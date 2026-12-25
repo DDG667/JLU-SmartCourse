@@ -542,6 +542,14 @@ impl GrabChannel {
         }
     }
 
+    pub fn description(self) -> &'static str {
+        match self {
+            GrabChannel::Auto => "自动（推荐）：若课程已在官网收藏则走收藏通道，否则自动走直选接口，不受官网收藏数量限制。",
+            GrabChannel::Direct => "直选：直接调用 /elective/clazz/add 提交选课，无需官网收藏，支持 301 二次确认与预选志愿。",
+            GrabChannel::Favorite => "收藏通道：调用官网收藏夹专属接口 /sc/clazz/addxk，需先将该课加入官网收藏夹（受官网数量上限约束）。",
+        }
+    }
+
     pub const ALL: [GrabChannel; 3] = [GrabChannel::Auto, GrabChannel::Direct, GrabChannel::Favorite];
 }
 

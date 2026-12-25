@@ -145,6 +145,29 @@ pub fn apply_tokyo_night_m3_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+/// Apply live user UI preferences (density & scrollbar visibility).
+pub fn apply_ui_preferences(ctx: &egui::Context, compact_ui: bool, always_show_scrollbar: bool) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = if compact_ui {
+        egui::vec2(6.0, 5.0)
+    } else {
+        egui::vec2(8.0, 8.0)
+    };
+    style.spacing.button_padding = if compact_ui {
+        egui::vec2(10.0, 4.0)
+    } else {
+        egui::vec2(12.0, 6.0)
+    };
+    style.spacing.interact_size = if compact_ui {
+        egui::vec2(28.0, 26.0)
+    } else {
+        egui::vec2(32.0, 30.0)
+    };
+    style.spacing.scroll.floating = !always_show_scrollbar;
+    style.spacing.scroll.bar_width = if always_show_scrollbar { 8.0 } else { 6.0 };
+    ctx.set_style(style);
+}
+
 fn candidate_cjk_font_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "windows")]

@@ -8,10 +8,26 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::core::crypto::{decrypt_local_secret, encrypt_local_secret, generate_local_key_hex};
-use crate::models::{GrabConfig, GrabItem};
+use crate::models::{GrabChannel, GrabConfig, GrabItem};
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+fn default_scroll_speed() -> f32 {
+    1.5
+}
+
+fn default_search_page_size() -> usize {
+    30
+}
+
+fn default_keepalive_interval_secs() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +41,22 @@ pub struct AppSettings {
     pub encrypted_password: String,
     #[serde(default)]
     pub grab_config: GrabConfig,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_scroll_speed")]
+    pub scroll_speed: f32,
+    #[serde(default)]
+    pub compact_ui: bool,
+    #[serde(default)]
+    pub always_show_scrollbar: bool,
+    #[serde(default)]
+    pub default_channel: GrabChannel,
+    #[serde(default = "default_search_page_size")]
+    pub search_page_size: usize,
+    #[serde(default = "default_true")]
+    pub keepalive_enabled: bool,
+    #[serde(default = "default_keepalive_interval_secs")]
+    pub keepalive_interval_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -35,6 +67,14 @@ impl Default for AppSettings {
             remember_password: false,
             encrypted_password: String::new(),
             grab_config: GrabConfig::default(),
+            ui_scale: default_ui_scale(),
+            scroll_speed: default_scroll_speed(),
+            compact_ui: false,
+            always_show_scrollbar: false,
+            default_channel: GrabChannel::Auto,
+            search_page_size: default_search_page_size(),
+            keepalive_enabled: true,
+            keepalive_interval_secs: default_keepalive_interval_secs(),
         }
     }
 }
@@ -207,5 +247,42 @@ mod tests {
         assert_eq!(store.decrypt_password_from_storage(&store.load_settings().encrypted_password), "");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_settings_backward_compat_and_ui_prefs() {
+        let legacy_json = r#"{"last_username":"20240001","remember_username":true}"#;
+        let legacy: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.last_username, "20240001");
+        assert!((legacy.ui_scale - 1.0).abs() < 1e-6);
+        assert!((legacy.scroll_speed - 1.5).abs() < 1e-6);
+        assert!(!legacy.compact_ui);
+        assert!(!legacy.always_show_scrollbar);
+        assert_eq!(legacy.default_channel, GrabChannel::Auto);
+        assert_eq!(legacy.search_page_size, 30);
+        assert!(legacy.keepalive_enabled);
+        assert_eq!(legacy.keepalive_interval_secs, 60);
+
+        let modified = AppSettings {
+            ui_scale: 1.25,
+            scroll_speed: 2.5,
+            compact_ui: true,
+            always_show_scrollbar: true,
+            default_channel: GrabChannel::Direct,
+            search_page_size: 50,
+            keepalive_enabled: false,
+            keepalive_interval_secs: 120,
+            ..legacy
+        };
+        let encoded = serde_json::to_string(&modified).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
+        assert!((decoded.ui_scale - 1.25).abs() < 1e-6);
+        assert!((decoded.scroll_speed - 2.5).abs() < 1e-6);
+        assert!(decoded.compact_ui);
+        assert!(decoded.always_show_scrollbar);
+        assert_eq!(decoded.default_channel, GrabChannel::Direct);
+        assert_eq!(decoded.search_page_size, 50);
+        assert!(!decoded.keepalive_enabled);
+        assert_eq!(decoded.keepalive_interval_secs, 120);
     }
 }

@@ -14,18 +14,19 @@ use crate::core::api_client::{CourseApiClient, JluApiClient, DEFAULT_BASE_URL};
 use crate::core::conflict_engine::detect_pair_conflict;
 use crate::core::grab_engine::{ConcurrentGrabEngine, GrabEvent, GrabHandle};
 use crate::core::mock_client::MockCourseApiClient;
-use crate::core::storage::AppStorage;
-use crate::models::{BatchInfo, Course, GrabChannel, GrabItem, StudentInfo};
+use crate::core::storage::{AppSettings, AppStorage};
+use crate::models::{BatchInfo, Course, GrabChannel, GrabItem, GrabMode, StudentInfo};
 use crate::ui::components::{
     m3_fab, m3_nav_item, m3_outlined_button, m3_snackbar, m3_status_pill, m3_tonal_button, M3Icon,
 };
-use crate::ui::theme::{apply_tokyo_night_m3_theme, install_cjk_fonts, TN};
+use crate::ui::theme::{apply_tokyo_night_m3_theme, apply_ui_preferences, install_cjk_fonts, TN};
 use crate::ui::views::batch_view::{render_batch_view, BatchAction};
 use crate::ui::views::grab_view::{render_grab_view, GrabAction, GrabViewState};
 use crate::ui::views::login_view::{render_login_view, LoginAction, LoginViewState};
 use crate::ui::views::queue_view::{render_queue_view, QueueAction, SolverModalState};
 use crate::ui::views::search_view::{render_search_view, SearchAction, SearchViewState};
 use crate::ui::views::selected_view::{render_selected_view, SelectedAction};
+use crate::ui::views::settings_view::{render_settings_view, SettingsAction, SettingsViewState};
 use crate::ui::views::timetable_view::{render_timetable_view, TimetableAction, TimetableViewState};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -42,6 +43,7 @@ enum NavPage {
     Timetable,
     Grab,
     Selected,
+    Settings,
 }
 
 enum AppEvent {
@@ -79,6 +81,8 @@ pub struct SmartCourseApp {
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
     storage: AppStorage,
+    settings: AppSettings,
+    last_applied_zoom: f32,
 
     screen: Screen,
     nav: NavPage,
@@ -100,6 +104,7 @@ pub struct SmartCourseApp {
     solver_state: SolverModalState,
     timetable_state: TimetableViewState,
     grab_state: GrabViewState,
+    settings_state: SettingsViewState,
     pending_drop: Option<Course>,
     snackbar: Option<Snackbar>,
 
@@ -119,20 +124,32 @@ impl SmartCourseApp {
 
         let (tx, rx) = mpsc::channel();
         let storage = AppStorage::default_storage();
-        let settings = storage.load_settings();
+        let mut settings = storage.load_settings();
+        settings.ui_scale = settings.ui_scale.clamp(0.75, 1.60);
+        settings.scroll_speed = settings.scroll_speed.clamp(0.4, 5.0);
+        settings.search_page_size = settings.search_page_size.clamp(10, 100);
+        settings.keepalive_interval_secs = settings.keepalive_interval_secs.clamp(30, 300);
+
+        apply_ui_preferences(&cc.egui_ctx, settings.compact_ui, settings.always_show_scrollbar);
+        cc.egui_ctx.set_zoom_factor(settings.ui_scale);
 
         let mut login_state = LoginViewState::default();
         login_state.remember_user = settings.remember_username;
         login_state.remember_password = settings.remember_password;
         if settings.remember_username {
-            login_state.username = settings.last_username;
+            login_state.username = settings.last_username.clone();
         }
         if settings.remember_password && !settings.encrypted_password.is_empty() {
             login_state.password = storage.decrypt_password_from_storage(&settings.encrypted_password);
         }
         login_state.loaded_font_name = loaded_font;
 
-        let grab_state = GrabViewState::from_config(settings.grab_config);
+        let mut search_state = SearchViewState::default();
+        search_state.page_size = settings.search_page_size;
+
+        let grab_state = GrabViewState::from_config(settings.grab_config.clone());
+        let settings_state = SettingsViewState::new(settings.ui_scale);
+        let last_applied_zoom = settings.ui_scale;
         let live_client = Arc::new(JluApiClient::new(DEFAULT_BASE_URL, false));
 
         let app = Self {
@@ -140,6 +157,8 @@ impl SmartCourseApp {
             tx,
             rx,
             storage,
+            settings,
+            last_applied_zoom,
             screen: Screen::Login,
             nav: NavPage::Search,
             live_client,
@@ -153,10 +172,11 @@ impl SmartCourseApp {
             grab_items: Vec::new(),
             grab_handle: None,
             login_state,
-            search_state: SearchViewState::default(),
+            search_state,
             solver_state: SolverModalState::default(),
             timetable_state: TimetableViewState::default(),
             grab_state,
+            settings_state,
             pending_drop: None,
             snackbar: None,
             last_keepalive: Instant::now(),
@@ -209,27 +229,26 @@ impl SmartCourseApp {
             self.login_state.status_is_error = true;
             return;
         }
-        let mut s = self.storage.load_settings();
-        s.remember_username = remember_user;
-        s.remember_password = remember_user && remember_password;
+        self.settings.remember_username = remember_user;
+        self.settings.remember_password = remember_user && remember_password;
         if remember_user {
-            s.last_username = username.trim().to_string();
+            self.settings.last_username = username.trim().to_string();
         } else {
-            s.last_username.clear();
+            self.settings.last_username.clear();
         }
-        if s.remember_password {
+        if self.settings.remember_password {
             match self.storage.encrypt_password_for_storage(&password) {
-                Ok(enc) => s.encrypted_password = enc,
+                Ok(enc) => self.settings.encrypted_password = enc,
                 Err(e) => {
                     self.notify(format!("本地保存密码失败：{e}"), TN::WARNING);
-                    s.encrypted_password.clear();
-                    s.remember_password = false;
+                    self.settings.encrypted_password.clear();
+                    self.settings.remember_password = false;
                 }
             }
         } else {
-            s.encrypted_password.clear();
+            self.settings.encrypted_password.clear();
         }
-        let _ = self.storage.save_settings(&s);
+        let _ = self.storage.save_settings(&self.settings);
 
         self.login_state.busy = true;
         self.login_state.status_msg = "正在登录选课系统…".into();
@@ -412,9 +431,8 @@ impl SmartCourseApp {
         }
 
         // Save config
-        let mut s = self.storage.load_settings();
-        s.grab_config = cfg.clone();
-        let _ = self.storage.save_settings(&s);
+        self.settings.grab_config = cfg.clone();
+        let _ = self.storage.save_settings(&self.settings);
 
         self.grab_state.snapshots.clear();
         self.grab_state.countdown_sec = None;
@@ -515,7 +533,7 @@ impl SmartCourseApp {
                         self.server_favorites = favs.clone();
                         if auto_seed_demo && self.grab_items.is_empty() {
                             for c in favs {
-                                self.grab_items.push(GrabItem::new(c, GrabChannel::Auto));
+                                self.grab_items.push(GrabItem::new(c, self.settings.default_channel));
                             }
                             if let Some(client) = self.active_client.clone() {
                                 let tx = self.tx.clone();
@@ -664,6 +682,11 @@ impl SmartCourseApp {
                 if m3_nav_item(ui, M3Icon::Check, "已选课程", Some(&s_badge), self.nav == NavPage::Selected).clicked() {
                     self.nav = NavPage::Selected;
                 }
+                ui.add_space(6.0);
+                if m3_nav_item(ui, M3Icon::Settings, "系统设置", None, self.nav == NavPage::Settings).clicked() {
+                    self.settings_state.draft_scale = self.settings.ui_scale;
+                    self.nav = NavPage::Settings;
+                }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     Frame::new()
@@ -785,7 +808,7 @@ impl SmartCourseApp {
                         SearchAction::AddToQueue(c) => {
                             if !self.grab_items.iter().any(|it| it.course.course_id == c.course_id) {
                                 let name = c.display_name();
-                                self.grab_items.push(GrabItem::new(c, GrabChannel::Auto));
+                                self.grab_items.push(GrabItem::new(c, self.settings.default_channel));
                                 self.persist_queue();
                                 self.notify(format!("已加入本地抢课清单：《{name}》（无收藏上限）"), TN::SUCCESS);
                             }
@@ -812,7 +835,7 @@ impl SmartCourseApp {
                             let mut added = 0;
                             for c in &self.server_favorites {
                                 if !existing.contains(&c.course_id) {
-                                    self.grab_items.push(GrabItem::new(c.clone(), GrabChannel::Auto));
+                                    self.grab_items.push(GrabItem::new(c.clone(), self.settings.default_channel));
                                     added += 1;
                                 }
                             }
@@ -878,7 +901,7 @@ impl SmartCourseApp {
                         TimetableAction::AddPreviewToQueue(c) => {
                             if !self.grab_items.iter().any(|it| it.course.course_id == c.course_id) {
                                 let name = c.display_name();
-                                self.grab_items.push(GrabItem::new(c, GrabChannel::Auto));
+                                self.grab_items.push(GrabItem::new(c, self.settings.default_channel));
                                 self.persist_queue();
                                 self.notify(format!("已将《{name}》加入本地抢课清单。"), TN::SUCCESS);
                             }
@@ -920,18 +943,109 @@ impl SmartCourseApp {
                         SelectedAction::Drop(c) => self.spawn_drop(c),
                     }
                 }
+                NavPage::Settings => {
+                    match render_settings_view(
+                        ui,
+                        &mut self.settings_state,
+                        &mut self.settings,
+                        &mut self.grab_state.config,
+                        &self.storage.base_dir,
+                        self.login_state.loaded_font_name.as_deref(),
+                        self.grab_state.running,
+                    ) {
+                        SettingsAction::None => {}
+                        SettingsAction::Changed => {
+                            self.settings.scroll_speed = self.settings.scroll_speed.clamp(0.4, 5.0);
+                            self.settings.search_page_size = self.settings.search_page_size.clamp(10, 100);
+                            self.settings.keepalive_interval_secs =
+                                self.settings.keepalive_interval_secs.clamp(30, 300);
+                            self.search_state.page_size = self.settings.search_page_size;
+                            apply_ui_preferences(
+                                ctx,
+                                self.settings.compact_ui,
+                                self.settings.always_show_scrollbar,
+                            );
+                            let _ = self.storage.save_settings(&self.settings);
+                        }
+                        SettingsAction::ApplyZoom(z) => {
+                            let z = z.clamp(0.75, 1.60);
+                            self.settings.ui_scale = z;
+                            self.settings_state.draft_scale = z;
+                            if (z - self.last_applied_zoom).abs() > 0.001 {
+                                ctx.set_zoom_factor(z);
+                                self.last_applied_zoom = z;
+                            }
+                            let _ = self.storage.save_settings(&self.settings);
+                        }
+                        SettingsAction::ClearSavedPassword => {
+                            self.settings.remember_password = false;
+                            self.settings.encrypted_password.clear();
+                            self.login_state.remember_password = false;
+                            self.login_state.password.clear();
+                            let _ = self.storage.save_settings(&self.settings);
+                            self.notify("已清除本地保存的加密密码。", TN::TERTIARY);
+                        }
+                        SettingsAction::OpenDataDir => {
+                            if let Err(e) = open::that(&self.storage.base_dir) {
+                                self.notify(format!("打开数据目录失败：{e}"), TN::ERROR);
+                            }
+                        }
+                        SettingsAction::ResetDefaults => {
+                            let defaults = AppSettings::default();
+                            self.settings.ui_scale = defaults.ui_scale;
+                            self.settings.scroll_speed = defaults.scroll_speed;
+                            self.settings.compact_ui = defaults.compact_ui;
+                            self.settings.always_show_scrollbar = defaults.always_show_scrollbar;
+                            self.settings.default_channel = defaults.default_channel;
+                            self.settings.search_page_size = defaults.search_page_size;
+                            self.settings.keepalive_enabled = defaults.keepalive_enabled;
+                            self.settings.keepalive_interval_secs = defaults.keepalive_interval_secs;
+                            self.settings.grab_config = defaults.grab_config;
+                            if !self.grab_state.running {
+                                self.grab_state.config = self.settings.grab_config.clone();
+                                self.grab_state.scavenge_mode =
+                                    self.grab_state.config.mode == GrabMode::Scavenge;
+                            }
+                            self.search_state.page_size = self.settings.search_page_size;
+                            self.settings_state.draft_scale = self.settings.ui_scale;
+                            if (self.settings.ui_scale - self.last_applied_zoom).abs() > 0.001 {
+                                ctx.set_zoom_factor(self.settings.ui_scale);
+                                self.last_applied_zoom = self.settings.ui_scale;
+                            }
+                            apply_ui_preferences(
+                                ctx,
+                                self.settings.compact_ui,
+                                self.settings.always_show_scrollbar,
+                            );
+                            let _ = self.storage.save_settings(&self.settings);
+                            self.notify(
+                                "已恢复默认界面与抢课参数（已保留账号凭据与本地清单）。",
+                                TN::SUCCESS,
+                            );
+                        }
+                    }
+                }
             });
     }
 }
 
 impl eframe::App for SmartCourseApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let scroll_mult = self.settings.scroll_speed.clamp(0.4, 5.0);
+        if (scroll_mult - 1.0).abs() > 0.01 {
+            ctx.input_mut(|i| {
+                i.smooth_scroll_delta *= scroll_mult;
+            });
+        }
+
         self.drain_events(ctx);
 
-        // Periodic keepalive every 60s when online
-        if self.screen == Screen::Main
+        // Periodic keepalive when online
+        let keepalive_secs = self.settings.keepalive_interval_secs.clamp(30, 300);
+        if self.settings.keepalive_enabled
+            && self.screen == Screen::Main
             && !self.active_client.as_ref().map(|c| c.is_demo()).unwrap_or(true)
-            && self.last_keepalive.elapsed() >= Duration::from_secs(60)
+            && self.last_keepalive.elapsed() >= Duration::from_secs(keepalive_secs)
         {
             self.last_keepalive = Instant::now();
             if let Some(client) = self.active_client.clone() {

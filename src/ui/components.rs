@@ -16,6 +16,7 @@ pub enum M3Icon {
     Bolt,
     Check,
     Stop,
+    Settings,
 }
 
 pub fn draw_m3_icon(painter: &Painter, center: Pos2, size: f32, icon: M3Icon, color: Color32) {
@@ -88,6 +89,27 @@ pub fn draw_m3_icon(painter: &Painter, center: Pos2, size: f32, icon: M3Icon, co
         M3Icon::Stop => {
             let sq = Rect::from_center_size(center, Vec2::splat(size * 0.62));
             painter.rect_filled(sq, CornerRadius::same(2), color);
+        }
+        M3Icon::Settings => {
+            let outer_r = s * 0.54;
+            let inner_r = s * 0.24;
+            let ring_stroke = Stroke::new((sw * 1.15).max(1.5_f32), color);
+            let tooth_stroke = Stroke::new((sw * 1.35).max(1.8_f32), color);
+            painter.circle_stroke(center, outer_r, ring_stroke);
+            painter.circle_stroke(center, inner_r, ring_stroke);
+            let r1 = s * 0.62;
+            let r2 = s * 0.88;
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (cs, sn) = (angle.cos(), angle.sin());
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + r1 * cs, center.y + r1 * sn),
+                        Pos2::new(center.x + r2 * cs, center.y + r2 * sn),
+                    ],
+                    tooth_stroke,
+                );
+            }
         }
     }
 }

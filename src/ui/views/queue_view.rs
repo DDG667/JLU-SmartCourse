@@ -47,6 +47,7 @@ pub fn render_queue_view(
     solver: &mut SolverModalState,
 ) -> QueueAction {
     let mut action = QueueAction::None;
+    let panel_w = ui.available_width();
 
     let enabled_cnt = items.iter().filter(|it| it.enabled).count();
     ui.horizontal(|ui| {
@@ -105,7 +106,10 @@ pub fn render_queue_view(
     // Queue list
     let avail_h = (ui.available_height() - 62.0).max(160.0);
     egui::ScrollArea::vertical()
+        .id_salt("queue_list_scroll")
         .max_height(avail_h)
+        .max_width(panel_w)
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             if items.is_empty() {
                 ui.add_space(28.0);
@@ -118,12 +122,17 @@ pub fn render_queue_view(
                 return;
             }
 
+            let card_outer_w = (panel_w - 12.0).max(460.0);
+            let inner_w = (card_outer_w - 24.0).max(400.0);
+            let switch_w = 42.0_f32;
+            let right_w = 264.0_f32;
+            let left_w = (inner_w - switch_w - right_w - 16.0).max(160.0);
+
             for idx in 0..len {
                 let it = &mut items[idx];
                 let cid = it.course.course_id.clone();
                 let summary = report.per_course.get(&cid);
 
-                let card_w = ui.available_width();
                 egui::Frame::new()
                     .fill(if it.enabled { TN::SURFACE } else { TN::SURFACE_LOW })
                     .stroke(Stroke::new(
@@ -133,24 +142,31 @@ pub fn render_queue_view(
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(12, 9))
                     .show(ui, |ui| {
-                        ui.set_min_width((card_w - 24.0).max(0.0));
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
                         ui.horizontal(|ui| {
-                            if m3_switch(ui, &mut it.enabled, "").changed() {
-                                action = QueueAction::Mutated;
-                            }
-                            m3_status_pill(
-                                ui,
-                                &format!("#{}", idx + 1),
-                                TN::PRIMARY_CONTAINER,
-                                TN::PRIMARY,
-                            );
-                            let left_w = (ui.available_width() - 292.0).max(180.0);
                             ui.allocate_ui_with_layout(
+                                Vec2::new(switch_w, 42.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    if m3_switch(ui, &mut it.enabled, "").changed() {
+                                        action = QueueAction::Mutated;
+                                    }
+                                },
+                            );
+                            let mid_resp = ui.allocate_ui_with_layout(
                                 Vec2::new(left_w, 0.0),
                                 Layout::top_down(Align::LEFT),
                                 |ui| {
+                                    ui.set_min_width(left_w);
                                     ui.set_max_width(left_w);
                                     ui.horizontal_wrapped(|ui| {
+                                        m3_status_pill(
+                                            ui,
+                                            &format!("#{}", idx + 1),
+                                            TN::PRIMARY_CONTAINER,
+                                            TN::PRIMARY,
+                                        );
                                         let title = if it.course.is_full() {
                                             format!("{} [满]", it.course.display_name())
                                         } else {
@@ -203,33 +219,41 @@ pub fn render_queue_view(
                                 },
                             );
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if m3_danger_button(ui, "移除").clicked() {
-                                    action = QueueAction::Remove(cid.clone());
-                                }
-                                ui.add_enabled_ui(idx + 1 < len, |ui| {
-                                    if m3_outlined_button(ui, "↓").clicked() {
-                                        action = QueueAction::Move(cid.clone(), 1);
+                            let row_h = mid_resp.response.rect.height().max(36.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(right_w, row_h),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if m3_danger_button(ui, "移除").clicked() {
+                                        action = QueueAction::Remove(cid.clone());
                                     }
-                                });
-                                ui.add_enabled_ui(idx > 0, |ui| {
-                                    if m3_outlined_button(ui, "↑").clicked() {
-                                        action = QueueAction::Move(cid.clone(), -1);
-                                    }
-                                });
-                                let prev_ch = it.channel;
-                                egui::ComboBox::from_id_salt(("ch", &cid))
-                                    .selected_text(it.channel.label())
-                                    .width(84.0)
-                                    .show_ui(ui, |ui| {
-                                        for ch in GrabChannel::ALL {
-                                            ui.selectable_value(&mut it.channel, ch, ch.label());
+                                    ui.add_enabled_ui(idx + 1 < len, |ui| {
+                                        if m3_outlined_button(ui, "↓").clicked() {
+                                            action = QueueAction::Move(cid.clone(), 1);
                                         }
                                     });
-                                if it.channel != prev_ch {
-                                    action = QueueAction::Mutated;
-                                }
-                            });
+                                    ui.add_enabled_ui(idx > 0, |ui| {
+                                        if m3_outlined_button(ui, "↑").clicked() {
+                                            action = QueueAction::Move(cid.clone(), -1);
+                                        }
+                                    });
+                                    let prev_ch = it.channel;
+                                    let ch_resp = egui::ComboBox::from_id_salt(("ch", &cid))
+                                        .selected_text(it.channel.label())
+                                        .width(84.0)
+                                        .show_ui(ui, |ui| {
+                                            for ch in GrabChannel::ALL {
+                                                ui.selectable_value(&mut it.channel, ch, ch.label())
+                                                    .on_hover_text(ch.description());
+                                            }
+                                        });
+                                    ch_resp.response.on_hover_text(it.channel.description());
+                                    if it.channel != prev_ch {
+                                        action = QueueAction::Mutated;
+                                    }
+                                },
+                            );
                         });
                     });
                 ui.add_space(5.0);
@@ -241,25 +265,38 @@ pub fn render_queue_view(
     let sel_c = report.selected_conflict_count();
     let pair_c = report.total_pairs();
     let grp_c = report.groups.len();
-    if sel_c > 0 || pair_c > 0 {
-        m3_tinted_card(ui, TN::WARNING_CONTAINER, TN::WARNING, |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "⚠ 冲突分析：{sel_c} 门与已选课程冲突 · 清单内部存在 {pair_c} 对互冲（共 {grp_c} 个冲突组）。建议运行「一键智能无冲突推荐」或前往「周课表」查看。"
-                ))
-                .color(TN::WARNING)
-                .strong(),
-            );
-        });
-    } else if !items.is_empty() {
-        m3_tinted_card(ui, TN::SUCCESS_CONTAINER, TN::SUCCESS, |ui| {
-            ui.label(
-                RichText::new("✓ 当前本地抢课清单与已选课程零冲突，且清单内部任意两门课时间均不重叠。")
-                    .color(TN::SUCCESS)
-                    .strong(),
-            );
-        });
-    }
+    ui.allocate_ui_with_layout(
+        Vec2::new(panel_w, 0.0),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.set_max_width(panel_w);
+            if sel_c > 0 || pair_c > 0 {
+                m3_tinted_card(ui, TN::WARNING_CONTAINER, TN::WARNING, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "⚠ 冲突分析：{sel_c} 门与已选课程冲突 · 清单内部存在 {pair_c} 对互冲（共 {grp_c} 个冲突组）。建议运行「一键智能无冲突推荐」或前往「周课表」查看。"
+                            ))
+                            .color(TN::WARNING)
+                            .strong(),
+                        )
+                        .wrap(),
+                    );
+                });
+            } else if !items.is_empty() {
+                m3_tinted_card(ui, TN::SUCCESS_CONTAINER, TN::SUCCESS, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("✓ 当前本地抢课清单与已选课程零冲突，且清单内部任意两门课时间均不重叠。")
+                                .color(TN::SUCCESS)
+                                .strong(),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+        },
+    );
 
     // M3 Conflict-Free Solver Modal
     if solver.open {

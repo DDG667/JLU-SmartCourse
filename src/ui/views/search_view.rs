@@ -138,6 +138,7 @@ pub fn render_search_view(
     queue_items: &[GrabItem],
 ) -> SearchAction {
     let mut action = SearchAction::None;
+    let panel_w = ui.available_width();
 
     // Header
     ui.horizontal(|ui| {
@@ -181,7 +182,7 @@ pub fn render_search_view(
     // Search & Filter Card
     m3_card(ui, |ui| {
         ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 210.0).max(160.0);
+            let input_w = (ui.available_width() - 196.0).max(160.0);
             let resp = m3_text_input(
                 ui,
                 &mut st.keyword,
@@ -265,7 +266,10 @@ pub fn render_search_view(
     // Course Cards List
     let avail_h = (ui.available_height() - 42.0).max(160.0);
     egui::ScrollArea::vertical()
+        .id_salt("search_results_scroll")
         .max_height(avail_h)
+        .max_width(panel_w)
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             if visible.is_empty() {
                 ui.add_space(24.0);
@@ -278,24 +282,29 @@ pub fn render_search_view(
                 return;
             }
 
+            let card_outer_w = (panel_w - 12.0).max(420.0);
+            let inner_w = (card_outer_w - 28.0).max(360.0);
+            let right_w = 204.0_f32;
+            let left_w = (inner_w - right_w - 10.0).max(160.0);
+
             for (c, summary) in &visible {
                 let in_queue = queue_items.iter().any(|it| it.course.course_id == c.course_id);
                 let is_sel = c.is_selected || selected_courses.iter().any(|s| s.course_id == c.course_id);
 
-                let card_w = ui.available_width();
                 egui::Frame::new()
                     .fill(TN::SURFACE)
                     .stroke(egui::Stroke::new(1.0_f32, TN::SURFACE_HIGHEST))
                     .corner_radius(egui::CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.set_min_width((card_w - 28.0).max(0.0));
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
                         ui.horizontal(|ui| {
-                            let left_w = (ui.available_width() - 216.0).max(200.0);
-                            ui.allocate_ui_with_layout(
+                            let left_resp = ui.allocate_ui_with_layout(
                                 Vec2::new(left_w, 0.0),
                                 Layout::top_down(Align::LEFT),
                                 |ui| {
+                                    ui.set_min_width(left_w);
                                     ui.set_max_width(left_w);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
@@ -363,42 +372,48 @@ pub fn render_search_view(
                                 },
                             );
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if m3_outlined_button(ui, "课表").on_hover_text("在周课表中预览位置与冲突").clicked() {
-                                    action = SearchAction::PreviewOnTimetable(c.clone());
-                                }
-                                let fav_label = if c.is_favorited { "★" } else { "☆" };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(fav_label)
-                                                .color(if c.is_favorited { TN::WARNING } else { TN::ON_SURFACE_VARIANT })
-                                                .size(15.0),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(egui::Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
-                                        .corner_radius(egui::CornerRadius::same(8))
-                                        .min_size(Vec2::new(34.0, 32.0)),
-                                    )
-                                    .on_hover_text("同步收藏到选课官网（受官网数量限制）")
-                                    .clicked()
-                                {
-                                    action = SearchAction::AddToFavorite(c.clone());
-                                }
-
-                                ui.add_enabled_ui(!is_sel && !in_queue, |ui| {
-                                    let lbl = if is_sel {
-                                        "已选"
-                                    } else if in_queue {
-                                        "已在清单"
-                                    } else {
-                                        "+ 清单"
-                                    };
-                                    if m3_tonal_button(ui, lbl).clicked() {
-                                        action = SearchAction::AddToQueue(c.clone());
+                            let row_h = left_resp.response.rect.height().max(34.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(right_w, row_h),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if m3_outlined_button(ui, "课表").on_hover_text("在周课表中预览位置与冲突").clicked() {
+                                        action = SearchAction::PreviewOnTimetable(c.clone());
                                     }
-                                });
-                            });
+                                    let fav_label = if c.is_favorited { "★" } else { "☆" };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(fav_label)
+                                                    .color(if c.is_favorited { TN::WARNING } else { TN::ON_SURFACE_VARIANT })
+                                                    .size(15.0),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .min_size(Vec2::new(34.0, 32.0)),
+                                        )
+                                        .on_hover_text("同步收藏到选课官网（受官网数量限制）")
+                                        .clicked()
+                                    {
+                                        action = SearchAction::AddToFavorite(c.clone());
+                                    }
+
+                                    ui.add_enabled_ui(!is_sel && !in_queue, |ui| {
+                                        let lbl = if is_sel {
+                                            "已选"
+                                        } else if in_queue {
+                                            "已在清单"
+                                        } else {
+                                            "+ 清单"
+                                        };
+                                        if m3_tonal_button(ui, lbl).clicked() {
+                                            action = SearchAction::AddToQueue(c.clone());
+                                        }
+                                    });
+                                },
+                            );
                         });
                     });
                 ui.add_space(5.0);
@@ -409,44 +424,49 @@ pub fn render_search_view(
     let total_pages = (st.total + st.page_size - 1).max(1) / st.page_size.max(1);
     let total_pages = total_pages.max(1);
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("显示 {} 条 / 共 {} 条", visible.len(), st.total))
-                .color(TN::ON_SURFACE_MUTED)
-                .size(12.0),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_enabled_ui(st.page < total_pages, |ui| {
-                if m3_outlined_button(ui, "下一页").clicked() {
-                    st.page += 1;
-                    action = SearchAction::Query {
-                        class_type: st.active_tab.clone(),
-                        page: st.page,
-                        page_size: st.page_size,
-                        keyword: st.keyword.clone(),
-                        only_available: st.only_available,
-                    };
-                }
-            });
+    ui.allocate_ui_with_layout(
+        Vec2::new(panel_w, 34.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_max_width(panel_w);
             ui.label(
-                RichText::new(format!("第 {} / {} 页", st.page, total_pages))
-                    .color(TN::ON_SURFACE_VARIANT)
-                    .size(12.5),
+                RichText::new(format!("显示 {} 条 / 共 {} 条", visible.len(), st.total))
+                    .color(TN::ON_SURFACE_MUTED)
+                    .size(12.0),
             );
-            ui.add_enabled_ui(st.page > 1, |ui| {
-                if m3_outlined_button(ui, "上一页").clicked() {
-                    st.page -= 1;
-                    action = SearchAction::Query {
-                        class_type: st.active_tab.clone(),
-                        page: st.page,
-                        page_size: st.page_size,
-                        keyword: st.keyword.clone(),
-                        only_available: st.only_available,
-                    };
-                }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(st.page < total_pages, |ui| {
+                    if m3_outlined_button(ui, "下一页").clicked() {
+                        st.page += 1;
+                        action = SearchAction::Query {
+                            class_type: st.active_tab.clone(),
+                            page: st.page,
+                            page_size: st.page_size,
+                            keyword: st.keyword.clone(),
+                            only_available: st.only_available,
+                        };
+                    }
+                });
+                ui.label(
+                    RichText::new(format!("第 {} / {} 页", st.page, total_pages))
+                        .color(TN::ON_SURFACE_VARIANT)
+                        .size(12.5),
+                );
+                ui.add_enabled_ui(st.page > 1, |ui| {
+                    if m3_outlined_button(ui, "上一页").clicked() {
+                        st.page -= 1;
+                        action = SearchAction::Query {
+                            class_type: st.active_tab.clone(),
+                            page: st.page,
+                            page_size: st.page_size,
+                            keyword: st.keyword.clone(),
+                            only_available: st.only_available,
+                        };
+                    }
+                });
             });
-        });
-    });
+        },
+    );
 
     action
 }
