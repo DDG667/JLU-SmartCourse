@@ -224,7 +224,11 @@ pub fn render_timetable_view(
 
     ui.horizontal_top(|ui| {
         // Left: Merged-block rounded desktop timetable grid
-        ui.allocate_ui(Vec2::new(grid_w, total_h), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(grid_w, total_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_max_width(grid_w);
             let header_h = 30.0_f32;
             let time_col_w = 48.0_f32;
             let cell_w = ((grid_w - time_col_w - 8.0) / 7.0).max(56.0_f32);
@@ -330,42 +334,33 @@ pub fn render_timetable_view(
                             let all_paused = entries.iter().all(|e| e.source == "queue_paused");
 
                             // Green = no conflict, Yellow = 2 conflicting courses, Red = 3+ conflicting courses
-                            let (bg, accent, text_fg, border) = if conflict_cnt >= 3 {
-                                (RED_BG, TN::ERROR, RED_FG, Stroke::new(1.5_f32, TN::ERROR))
+                            let (bg, text_fg, border) = if conflict_cnt >= 3 {
+                                (RED_BG, RED_FG, Stroke::new(1.5_f32, TN::ERROR))
                             } else if conflict_cnt == 2 {
-                                (YELLOW_BG, TN::WARNING, YELLOW_FG, Stroke::new(1.3_f32, TN::WARNING))
+                                (YELLOW_BG, YELLOW_FG, Stroke::new(1.3_f32, TN::WARNING))
                             } else if has_preview {
                                 (
                                     GREEN_BG,
-                                    TN::SECONDARY,
                                     GREEN_FG,
                                     Stroke::new(1.3_f32, TN::SECONDARY),
                                 )
                             } else if all_paused {
                                 (
                                     Color32::from_rgba_unmultiplied(GREEN_BG.r(), GREEN_BG.g(), GREEN_BG.b(), 145),
-                                    Color32::from_rgba_unmultiplied(TN::SUCCESS.r(), TN::SUCCESS.g(), TN::SUCCESS.b(), 145),
                                     Color32::from_rgba_unmultiplied(GREEN_FG.r(), GREEN_FG.g(), GREEN_FG.b(), 170),
                                     Stroke::NONE,
                                 )
                             } else if entries.iter().any(|e| e.source == "queue") {
                                 (
                                     GREEN_BG,
-                                    TN::SUCCESS,
                                     GREEN_FG,
                                     Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x9e, 0xce, 0x6a, 110)),
                                 )
                             } else {
-                                (GREEN_BG, TN::SUCCESS, GREEN_FG, Stroke::NONE)
+                                (GREEN_BG, GREEN_FG, Stroke::NONE)
                             };
 
                             painter.rect(card, CornerRadius::same(6), bg, border, egui::StrokeKind::Inside);
-                            // Desktop left 3px accent stripe
-                            let bar = Rect::from_min_size(
-                                Pos2::new(card.left() + 1.5, card.top() + 4.0),
-                                Vec2::new(3.0, (card.height() - 8.0).max(2.0)),
-                            );
-                            painter.rect_filled(bar, CornerRadius::same(2), accent);
 
                             // Highlight active cell selection border if any merged row is selected
                             if let Some((ar, ad)) = st.active_cell {
@@ -409,8 +404,8 @@ pub fn render_timetable_view(
 
                             // Clipped auto-wrapping text layout (never overflows card bounds!)
                             let inner_rect = Rect::from_min_max(
-                                Pos2::new(card.left() + 7.5, card.top() + 3.0),
-                                Pos2::new(card.right() - 4.0, card.bottom() - 3.0),
+                                Pos2::new(card.left() + 5.0, card.top() + 3.0),
+                                Pos2::new(card.right() - 5.0, card.bottom() - 3.0),
                             );
                             if inner_rect.width() > 10.0 && inner_rect.height() > 10.0 {
                                 let wrap_w = inner_rect.width().max(18.0);
@@ -457,7 +452,11 @@ pub fn render_timetable_view(
         ui.add_space(6.0);
 
         // Right: Side Sheet Inspector + Conflict Matrix
-        ui.allocate_ui(Vec2::new(side_w, total_h), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(side_w, total_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_max_width(side_w);
             m3_card(ui, |ui| {
                 if let Some((r, d)) = st.active_cell {
                     let entries = &cells[r][d];
@@ -535,43 +534,47 @@ pub fn render_timetable_view(
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal_wrapped(|ui| {
-                                            m3_status_pill(ui, badge, bg, fg);
-                                            ui.label(
-                                                RichText::new(e.course.display_name())
-                                                    .color(TN::ON_SURFACE_BRIGHT)
-                                                    .size(12.5)
-                                                    .strong(),
+                                        let inner_w = (ui.available_width() - 4.0).max(120.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(inner_w);
+                                            ui.set_max_width(inner_w);
+                                            ui.horizontal_wrapped(|ui| {
+                                                m3_status_pill(ui, badge, bg, fg);
+                                                ui.label(
+                                                    RichText::new(e.course.display_name())
+                                                        .color(TN::ON_SURFACE_BRIGHT)
+                                                        .size(12.5)
+                                                        .strong(),
+                                                );
+                                            });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{} · {}{}",
+                                                        if e.course.teacher.is_empty() { "教师待定" } else { &e.course.teacher },
+                                                        combined_wk,
+                                                        if loc.is_empty() { String::new() } else { format!(" · {loc}") }
+                                                    ))
+                                                    .color(TN::ON_SURFACE_VARIANT)
+                                                    .size(11.5),
+                                                )
+                                                .wrap(),
                                             );
+                                            if e.source == "queue" {
+                                                if m3_outlined_button(ui, "暂停抢课").clicked() {
+                                                    action = TimetableAction::ToggleQueueItem(e.course.course_id.clone(), false);
+                                                }
+                                            } else if e.source == "queue_paused" {
+                                                if m3_tonal_button(ui, "重新启用").clicked() {
+                                                    action = TimetableAction::ToggleQueueItem(e.course.course_id.clone(), true);
+                                                }
+                                            } else if e.source == "preview"
+                                                && !queue_items.iter().any(|q| q.course.course_id == e.course.course_id)
+                                                && m3_tonal_button(ui, "加入本地清单").clicked()
+                                            {
+                                                action = TimetableAction::AddPreviewToQueue(e.course.clone());
+                                            }
                                         });
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "{} · {}{}",
-                                                    if e.course.teacher.is_empty() { "教师待定" } else { &e.course.teacher },
-                                                    combined_wk,
-                                                    if loc.is_empty() { String::new() } else { format!(" · {loc}") }
-                                                ))
-                                                .color(TN::ON_SURFACE_VARIANT)
-                                                .size(11.5),
-                                            )
-                                            .wrap(),
-                                        );
-                                        if e.source == "queue" {
-                                            if m3_outlined_button(ui, "暂停抢课").clicked() {
-                                                action = TimetableAction::ToggleQueueItem(e.course.course_id.clone(), false);
-                                            }
-                                        } else if e.source == "queue_paused" {
-                                            if m3_tonal_button(ui, "重新启用").clicked() {
-                                                action = TimetableAction::ToggleQueueItem(e.course.course_id.clone(), true);
-                                            }
-                                        } else if e.source == "preview"
-                                            && !queue_items.iter().any(|q| q.course.course_id == e.course.course_id)
-                                            && m3_tonal_button(ui, "加入本地清单").clicked()
-                                        {
-                                            action = TimetableAction::AddPreviewToQueue(e.course.clone());
-                                        }
                                     });
                                 ui.add_space(4.0);
                             }

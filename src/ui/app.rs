@@ -719,7 +719,7 @@ impl SmartCourseApp {
                         } else {
                             b.batch_name.clone()
                         };
-                        if m3_tonal_button(ui, &format!("轮次：{short} ▾")).clicked() && !self.grab_state.running {
+                        if m3_tonal_button(ui, &format!("轮次：{short}")).clicked() && !self.grab_state.running {
                             self.screen = Screen::BatchSelect;
                         }
                     }

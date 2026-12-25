@@ -227,8 +227,13 @@ pub fn m3_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
-            ui.set_min_width((target_w - 28.0).max(0.0));
-            add_contents(ui)
+            let inner_w = (target_w - 28.0).max(0.0);
+            ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                add_contents(ui)
+            })
+            .inner
         })
         .inner
 }
@@ -247,8 +252,13 @@ pub fn m3_tinted_card<R>(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.set_min_width((target_w - 28.0).max(0.0));
-            add_contents(ui)
+            let inner_w = (target_w - 28.0).max(0.0);
+            ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                add_contents(ui)
+            })
+            .inner
         })
         .inner
 }
