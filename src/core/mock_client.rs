@@ -216,6 +216,9 @@ impl MockCourseApiClient {
                 tactic_name: "可选可退".into(),
                 type_code: "02".into(),
                 type_name: "正选".into(),
+                batch_type: "01".into(),
+                need_confirm: false,
+                is_confirmed: true,
                 can_select: true,
                 clazz_type_list: vec![
                     "TJKC".into(),
@@ -239,6 +242,9 @@ impl MockCourseApiClient {
                 tactic_name: "可选可退".into(),
                 type_code: "03".into(),
                 type_name: "退补选".into(),
+                batch_type: "01".into(),
+                need_confirm: false,
+                is_confirmed: true,
                 can_select: true,
                 clazz_type_list: vec![
                     "TJKC".into(),

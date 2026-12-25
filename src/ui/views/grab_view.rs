@@ -1,7 +1,11 @@
 //! Material 3 + Tokyo Night Concurrent Grab Control Console.
 
-use chrono::{Local, NaiveDateTime};
+use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
 use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
+
+fn beijing_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset")
+}
 
 use crate::models::{GrabConfig, GrabMode, GrabSnapshot, GrabState};
 use crate::ui::components::{
@@ -32,7 +36,7 @@ pub struct GrabViewState {
 
 impl GrabViewState {
     pub fn from_config(cfg: GrabConfig) -> Self {
-        let default_dt = (Local::now() + chrono::Duration::seconds(15))
+        let default_dt = (Local::now().with_timezone(&beijing_offset()) + chrono::Duration::seconds(15))
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         Self {
@@ -48,10 +52,12 @@ impl GrabViewState {
     }
 
     pub fn set_default_launch_time(&mut self, begin_time: &str) {
+        let cst = beijing_offset();
+        let now_cst = Local::now().with_timezone(&cst);
         for fmt in ["%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"] {
             if let Ok(naive) = NaiveDateTime::parse_from_str(begin_time.trim(), fmt) {
-                if let Some(dt) = naive.and_local_timezone(Local).single() {
-                    if dt > Local::now() - chrono::Duration::seconds(5) {
+                if let Some(dt) = cst.from_local_datetime(&naive).single() {
+                    if dt > now_cst - chrono::Duration::seconds(5) {
                         self.sched_time_text = dt.format("%Y-%m-%d %H:%M:%S").to_string();
                         return;
                     }
@@ -87,16 +93,17 @@ impl GrabViewState {
         cfg.rush_interval_max_ms = cfg.rush_interval_max_ms.max(cfg.rush_interval_min_ms);
         cfg.scavenge_interval_max_ms = cfg.scavenge_interval_max_ms.max(cfg.scavenge_interval_min_ms);
         cfg.scheduled_start_ts = if self.sched_enabled {
+            let cst = beijing_offset();
             let mut parsed = None;
             for fmt in ["%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"] {
                 if let Ok(naive) = NaiveDateTime::parse_from_str(self.sched_time_text.trim(), fmt) {
-                    if let Some(dt) = naive.and_local_timezone(Local).single() {
+                    if let Some(dt) = cst.from_local_datetime(&naive).single() {
                         parsed = Some(dt.timestamp() as f64);
                         break;
                     }
                 }
             }
-            Some(parsed.ok_or_else(|| "定时开抢时间格式错误，请使用 YYYY-MM-DD HH:MM:SS".to_string())?)
+            Some(parsed.ok_or_else(|| "定时开抢时间格式错误，请使用北京时间 YYYY-MM-DD HH:MM:SS".to_string())?)
         } else {
             None
         };
@@ -176,14 +183,16 @@ pub fn render_grab_view(
             m3_switch(ui, &mut st.config.skip_selected_conflicts, "启动跳过与已选冲突项");
             ui.add_space(8.0);
             m3_switch(ui, &mut st.config.auto_confirm_301, "自动通过 301 确认");
+            ui.add_space(8.0);
+            m3_switch(ui, &mut st.config.verify_success_via_selected, "入队后二次核验已选结果");
         });
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!st.running, |ui| {
-                m3_switch(ui, &mut st.sched_enabled, "定时准点开抢");
+                m3_switch(ui, &mut st.sched_enabled, "定时准点开抢 (UTC+8)");
                 ui.add_enabled_ui(st.sched_enabled, |ui| {
-                    m3_text_input(ui, &mut st.sched_time_text, "YYYY-MM-DD HH:MM:SS", 180.0, false);
+                    m3_text_input(ui, &mut st.sched_time_text, "北京时间 YYYY-MM-DD HH:MM:SS", 190.0, false);
                 });
             });
             if m3_tonal_button(ui, "同步时钟").clicked() {

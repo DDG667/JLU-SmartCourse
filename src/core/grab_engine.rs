@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 
 use crate::core::api_client::CourseApiClient;
 use crate::core::conflict_engine::detect_pair_conflict;
@@ -14,6 +14,7 @@ use crate::core::response_classifier::{classify_attempt, ResponseDecision};
 use crate::models::{Course, GrabConfig, GrabItem, GrabMode, GrabSnapshot, GrabState};
 
 type CancelMap = HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>;
+type CourseMap = Arc<RwLock<HashMap<String, Course>>>;
 
 #[derive(Clone)]
 struct FinalizeCtx {
@@ -52,7 +53,14 @@ impl FinalizeCtx {
         snap
     }
 
-    async fn finalize(&self, item: &GrabItem, state: GrabState, course_start: Instant, msg: String) {
+    async fn finalize(
+        &self,
+        item: &GrabItem,
+        state: GrabState,
+        course_start: Instant,
+        msg: String,
+        allow_prune: bool,
+    ) {
         let cid = &item.course.course_id;
         let mut done = self.done_set.lock().await;
         if !done.insert(cid.clone()) {
@@ -75,7 +83,7 @@ impl FinalizeCtx {
                 "✔ 抢课成功：《{}》（{msg}）",
                 item.course.display_name()
             )));
-            if self.prune_enabled {
+            if allow_prune && self.prune_enabled {
                 for other in self.all_items.iter() {
                     let ocid = &other.course.course_id;
                     if ocid == cid || done.contains(ocid) || !other.skip_on_conflict {
@@ -121,6 +129,8 @@ pub enum GrabEvent {
     Snapshot(GrabSnapshot),
     Log(String),
     Countdown(f64),
+    CoursesRefreshed(HashMap<String, Course>),
+    ClockUpdated(f64),
     SessionExpired,
     Finished(Vec<GrabSnapshot>),
 }
@@ -187,6 +197,54 @@ async fn sleep_or_cancel_pair(
         }
         _ = &mut n_stop => true,
         _ = &mut n_course => true,
+    }
+}
+
+async fn refresh_courses_into_map(
+    client: &Arc<dyn CourseApiClient>,
+    course_map: &CourseMap,
+    timeout_dur: Duration,
+    emit: &Arc<dyn Fn(GrabEvent) + Send + Sync>,
+    label: &str,
+) {
+    let snapshot: Vec<Course> = course_map.read().await.values().cloned().collect();
+    if snapshot.is_empty() {
+        return;
+    }
+    match tokio::time::timeout(timeout_dur, client.refresh_course_secrets(&snapshot)).await {
+        Ok(Ok(fresh_map)) => {
+            if fresh_map.is_empty() {
+                return;
+            }
+            let mut merged_out = HashMap::new();
+            let mut map = course_map.write().await;
+            for (cid, fresh) in fresh_map {
+                if let Some(entry) = map.get_mut(&cid) {
+                    entry.merge_fresh_from(&fresh);
+                    merged_out.insert(cid, entry.clone());
+                }
+            }
+            drop(map);
+            if !merged_out.is_empty() {
+                let updated = merged_out.len();
+                emit(GrabEvent::CoursesRefreshed(merged_out));
+                emit(GrabEvent::Log(format!(
+                    "{label}：已刷新 {updated}/{} 门课程的最新 secretVal 与收藏状态",
+                    snapshot.len()
+                )));
+            }
+        }
+        Ok(Err(e)) => {
+            emit(GrabEvent::Log(format!(
+                "⚠ {label}刷新 secretVal 失败（将使用本地缓存继续）：{e}"
+            )));
+        }
+        Err(_) => {
+            emit(GrabEvent::Log(format!(
+                "⚠ {label}刷新 secretVal 超时（{:.1}s），为避免耽误开抢直接继续",
+                timeout_dur.as_secs_f64()
+            )));
+        }
     }
 }
 
@@ -284,48 +342,7 @@ async fn run_inner(
         final_snaps.lock().await.insert(it.course.course_id.clone(), s);
     }
 
-    // Scheduled countdown phase
-    if let Some(target_ts) = config.scheduled_start_ts {
-        let offset_sec = config.server_offset_ms / 1000.0;
-        let wake_target = target_ts - (config.prelaunch_ms as f64 / 1000.0);
-        emit(GrabEvent::Log(format!(
-            "已启用定时准点开抢（服务器时钟偏移 {:+.0}ms，提前 {}ms 发射）",
-            config.server_offset_ms, config.prelaunch_ms
-        )));
-        loop {
-            if stop_flag.load(Ordering::Relaxed) {
-                let mut out = Vec::new();
-                for it in &active_items {
-                    let s = emit_snap(it, GrabState::Cancelled, 0, run_start, "倒计时期间已停止".into());
-                    out.push(s);
-                }
-                return out;
-            }
-            let server_now = now_epoch_sec() + offset_sec;
-            let remaining = wake_target - server_now;
-            if !remaining.is_finite() {
-                emit(GrabEvent::Log("检测到无效倒计时时间戳，跳过等待立即开始。".into()));
-                break;
-            }
-            let display_rem = (target_ts - server_now).max(0.0);
-            emit(GrabEvent::Countdown(display_rem));
-            if remaining <= 0.0 {
-                emit(GrabEvent::Log("倒计时结束，并发抢课引擎立即开火！".into()));
-                break;
-            }
-            let wait_s = remaining.clamp(0.005, if remaining < 2.0 { 0.05 } else { 0.25 });
-            if sleep_or_cancel(Duration::from_secs_f64(wait_s), &stop_flag, &stop_notify).await {
-                let mut out = Vec::new();
-                for it in &active_items {
-                    let s = emit_snap(it, GrabState::Cancelled, 0, run_start, "倒计时期间已停止".into());
-                    out.push(s);
-                }
-                return out;
-            }
-        }
-    }
-
-    // Pre-filter already-selected conflicts
+    // Pre-filter already-selected conflicts before countdown / secret refresh
     let mut to_launch = Vec::new();
     for it in active_items {
         if config.skip_selected_conflicts {
@@ -358,6 +375,120 @@ async fn run_inner(
         return final_snaps.lock().await.values().cloned().collect();
     }
 
+    let course_map: CourseMap = Arc::new(RwLock::new(
+        to_launch
+            .iter()
+            .map(|it| (it.course.course_id.clone(), it.course.clone()))
+            .collect(),
+    ));
+
+    // Scheduled countdown phase with pre-launch clock recalibration & secret refresh
+    let has_scheduled_start = config.scheduled_start_ts.is_some();
+    if let Some(target_ts) = config.scheduled_start_ts {
+        let mut offset_sec = config.server_offset_ms / 1000.0;
+        let mut wake_target = target_ts - (config.prelaunch_ms as f64 / 1000.0);
+        emit(GrabEvent::Log(format!(
+            "已启用定时准点开抢（服务器时钟偏移 {:+.0}ms，提前 {}ms 发射）",
+            config.server_offset_ms, config.prelaunch_ms
+        )));
+
+        let mut clock_recalibrated = false;
+        let mut secrets_refreshed = false;
+        let initial_rem = wake_target - (now_epoch_sec() + offset_sec);
+        if initial_rem.is_finite() && initial_rem > 0.0 && initial_rem < 20.0 {
+            clock_recalibrated = true;
+            secrets_refreshed = true;
+            if initial_rem >= 2.0 {
+                let budget = Duration::from_secs_f64((initial_rem - 1.0).clamp(1.0, 4.0));
+                refresh_courses_into_map(&client, &course_map, budget, &emit, "倒计时预刷新").await;
+            } else {
+                emit(GrabEvent::Log("距开抢不足 2 秒，跳过预刷新以准点发射。".into()));
+            }
+        }
+
+        loop {
+            if stop_flag.load(Ordering::Relaxed) {
+                let mut out = Vec::new();
+                for it in &to_launch {
+                    let s = emit_snap(it, GrabState::Cancelled, 0, run_start, "倒计时期间已停止".into());
+                    out.push(s);
+                }
+                for s in final_snaps.lock().await.values() {
+                    if !out.iter().any(|x| x.course_id == s.course_id) {
+                        out.push(s.clone());
+                    }
+                }
+                return out;
+            }
+            let server_now = now_epoch_sec() + offset_sec;
+            let remaining = wake_target - server_now;
+            if !remaining.is_finite() {
+                emit(GrabEvent::Log("检测到无效倒计时时间戳，跳过等待立即开始。".into()));
+                break;
+            }
+
+            if !clock_recalibrated && remaining <= 20.0 && remaining > 5.0 {
+                clock_recalibrated = true;
+                if let Ok(Ok(new_offset_ms)) =
+                    tokio::time::timeout(Duration::from_secs(3), client.sync_server_time()).await
+                {
+                    offset_sec = new_offset_ms / 1000.0;
+                    wake_target = target_ts - (config.prelaunch_ms as f64 / 1000.0);
+                    emit(GrabEvent::ClockUpdated(new_offset_ms));
+                    emit(GrabEvent::Log(format!(
+                        "T-20s 重新校准服务器时钟完成，最新偏移 {new_offset_ms:+.0}ms"
+                    )));
+                }
+            }
+
+            if !secrets_refreshed && remaining <= 15.0 && remaining > 2.0 {
+                secrets_refreshed = true;
+                let budget = Duration::from_secs_f64((remaining - 1.0).clamp(1.0, 4.0));
+                refresh_courses_into_map(&client, &course_map, budget, &emit, "T-15s 自动刷新").await;
+            }
+
+            let server_now = now_epoch_sec() + offset_sec;
+            let remaining = wake_target - server_now;
+            let display_rem = (target_ts - server_now).max(0.0);
+            emit(GrabEvent::Countdown(display_rem));
+            if remaining <= 0.0 {
+                emit(GrabEvent::Log("倒计时结束，并发抢课引擎立即开火！".into()));
+                break;
+            }
+            let wait_s = remaining.clamp(0.005, if remaining < 2.0 { 0.05 } else { 0.25 });
+            if sleep_or_cancel(Duration::from_secs_f64(wait_s), &stop_flag, &stop_notify).await {
+                let mut out = Vec::new();
+                for it in &to_launch {
+                    let s = emit_snap(it, GrabState::Cancelled, 0, run_start, "倒计时期间已停止".into());
+                    out.push(s);
+                }
+                for s in final_snaps.lock().await.values() {
+                    if !out.iter().any(|x| x.course_id == s.course_id) {
+                        out.push(s.clone());
+                    }
+                }
+                return out;
+            }
+        }
+    } else {
+        refresh_courses_into_map(&client, &course_map, Duration::from_secs(5), &emit, "开抢前自动刷新").await;
+    }
+
+    // Warn about courses requiring experimental sub-class selection
+    {
+        let latest = course_map.read().await;
+        for c in latest.values() {
+            if c.has_test && c.test_clazz_id.is_empty() {
+                emit(GrabEvent::Log(format!(
+                    "⚠ 《{}》含实验班但未绑定 testClazzId，建议先在官网收藏并选定实验班！",
+                    c.display_name()
+                )));
+            }
+        }
+    }
+
+    let launch_instant = Instant::now();
+    let global_backoff_until_ms = Arc::new(AtomicU64::new(0));
     let concurrency = config.max_concurrency.max(1);
     let lanes = config.lanes_per_course.clamp(1, 3);
     let semaphore = Arc::new(Semaphore::new(concurrency));
@@ -414,6 +545,8 @@ async fn run_inner(
         let attempts_map = attempts_map.clone();
         let session_expired = session_expired.clone();
         let fin_ctx = fin_ctx.clone();
+        let course_map = course_map.clone();
+        let global_backoff_until_ms = global_backoff_until_ms.clone();
 
         course_handles.push(tokio::spawn(async move {
             let cid = item.course.course_id.clone();
@@ -422,6 +555,9 @@ async fn run_inner(
             let course_start = Instant::now();
 
             let confirm_pending = Arc::new(AtomicBool::new(false));
+            let verifying = Arc::new(AtomicBool::new(false));
+            let secret_refresh_state: Arc<Mutex<(Option<Instant>, u32)>> =
+                Arc::new(Mutex::new((None, 0)));
             let unknown_state = Arc::new(Mutex::new((String::new(), 0u32)));
             let mut lane_tasks = Vec::with_capacity(lanes);
 
@@ -436,10 +572,14 @@ async fn run_inner(
                 let semaphore = semaphore.clone();
                 let attempt_counter = attempt_counter.clone();
                 let confirm_pending = confirm_pending.clone();
+                let verifying = verifying.clone();
+                let secret_refresh_state = secret_refresh_state.clone();
                 let unknown_state = unknown_state.clone();
                 let emit = emit.clone();
                 let fin_ctx = fin_ctx.clone();
                 let session_expired = session_expired.clone();
+                let course_map = course_map.clone();
+                let global_backoff_until_ms = global_backoff_until_ms.clone();
                 let item = item.clone();
 
                 lane_tasks.push(tokio::spawn(async move {
@@ -450,8 +590,18 @@ async fn run_inner(
                         }
                     }
 
-                    let mut retry_num: u32 = 0;
+                    let mut net_err_streak: u32 = 0;
+                    let mut rl_streak: u32 = 0;
                     loop {
+                        let now_ms = run_start.elapsed().as_millis() as u64;
+                        let until_ms = global_backoff_until_ms.load(Ordering::Acquire);
+                        if until_ms > now_ms {
+                            let wait = Duration::from_millis(until_ms - now_ms);
+                            if sleep_or_cancel_pair(wait, &stop_flag, &stop_notify, &course_flag, &course_notify).await {
+                                return;
+                            }
+                        }
+
                         let n_stop = stop_notify.notified();
                         let n_course = course_notify.notified();
                         tokio::pin!(n_stop, n_course);
@@ -476,6 +626,12 @@ async fn run_inner(
                             return;
                         }
 
+                        let cur_course = course_map
+                            .read()
+                            .await
+                            .get(&item.course.course_id)
+                            .cloned()
+                            .unwrap_or_else(|| item.course.clone());
                         let use_confirm = confirm_pending.swap(false, Ordering::SeqCst);
                         let cur_attempts = attempt_counter.fetch_add(1, Ordering::SeqCst) + 1;
                         fin_ctx.emit_snap(
@@ -487,7 +643,7 @@ async fn run_inner(
                         );
 
                         let attempt = client
-                            .select_course_once(&item.course, item.channel, use_confirm)
+                            .select_course_once(&cur_course, item.channel, use_confirm)
                             .await;
                         drop(permit);
 
@@ -495,13 +651,104 @@ async fn run_inner(
                             return;
                         }
 
+                        if attempt.error.is_some() {
+                            net_err_streak = net_err_streak.saturating_add(1);
+                        } else {
+                            net_err_streak = 0;
+                        }
+
                         let cur_mode = GrabMode::from_u8(live_mode.load(Ordering::Relaxed));
                         let cls = classify_attempt(&attempt, cur_mode);
+                        if cls.decision != ResponseDecision::RateLimited {
+                            rl_streak = 0;
+                        }
 
                         let wait_dur = match cls.decision {
                             ResponseDecision::Success => {
-                                fin_ctx.finalize(&item, GrabState::Succeeded, course_start, cls.reason).await;
-                                return;
+                                if cls.is_queued_async && config.verify_success_via_selected {
+                                    if verifying
+                                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                        .is_err()
+                                    {
+                                        Duration::from_millis(200)
+                                    } else {
+                                        fin_ctx.emit_snap(
+                                            &item,
+                                            GrabState::Racing,
+                                            cur_attempts,
+                                            course_start,
+                                            "已入队，核验选课结果中…".into(),
+                                        );
+                                        let mut any_ok = false;
+                                        let mut last_err: Option<String> = None;
+                                        for &wait_ms in &[400u64, 800, 1400] {
+                                            if sleep_or_cancel_pair(
+                                                Duration::from_millis(wait_ms),
+                                                &stop_flag,
+                                                &stop_notify,
+                                                &course_flag,
+                                                &course_notify,
+                                            )
+                                            .await
+                                            {
+                                                verifying.store(false, Ordering::SeqCst);
+                                                return;
+                                            }
+                                            match client.get_selected_courses().await {
+                                                Ok(sel_list) => {
+                                                    any_ok = true;
+                                                    if sel_list
+                                                        .iter()
+                                                        .any(|s| s.course_id == cur_course.course_id)
+                                                    {
+                                                        fin_ctx
+                                                            .finalize(
+                                                                &item,
+                                                                GrabState::Succeeded,
+                                                                course_start,
+                                                                "已确认选课成功".into(),
+                                                                true,
+                                                            )
+                                                            .await;
+                                                        return;
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    last_err = Some(e);
+                                                }
+                                            }
+                                        }
+                                        if any_ok {
+                                            emit(GrabEvent::Log(format!(
+                                                "⚠ 《{}》入队后未在已选列表中确认，自动继续重试…",
+                                                item.course.display_name()
+                                            )));
+                                            verifying.store(false, Ordering::SeqCst);
+                                            Duration::from_millis(80)
+                                        } else {
+                                            emit(GrabEvent::Log(format!(
+                                                "⚠ 《{}》核验已选列表失败（{}），保守标记已入队但不剪枝备选课。",
+                                                item.course.display_name(),
+                                                last_err.unwrap_or_default()
+                                            )));
+                                            fin_ctx
+                                                .finalize(
+                                                    &item,
+                                                    GrabState::Succeeded,
+                                                    course_start,
+                                                    "已入队（核验超时，请查已选）".into(),
+                                                    false,
+                                                )
+                                                .await;
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    fin_ctx
+                                        .finalize(&item, GrabState::Succeeded, course_start, cls.reason, true)
+                                        .await;
+                                    return;
+                                }
                             }
                             ResponseDecision::NeedConfirm => {
                                 if config.auto_confirm_301 && !use_confirm {
@@ -514,13 +761,90 @@ async fn run_inner(
                                     Duration::from_millis(20)
                                 } else {
                                     fin_ctx
-                                        .finalize(&item, GrabState::Failed, course_start, format!("需手动确认: {}", cls.reason))
+                                        .finalize(
+                                            &item,
+                                            GrabState::Failed,
+                                            course_start,
+                                            format!("需手动确认: {}", cls.reason),
+                                            false,
+                                        )
                                         .await;
                                     return;
                                 }
                             }
+                            ResponseDecision::NeedSecretRefresh => {
+                                let action = {
+                                    let mut st = secret_refresh_state.lock().await;
+                                    if st.0.map(|t| t.elapsed() < Duration::from_secs(3)).unwrap_or(false) {
+                                        None
+                                    } else if st.1 >= 2 {
+                                        Some(Err(st.1))
+                                    } else {
+                                        st.0 = Some(Instant::now());
+                                        st.1 += 1;
+                                        Some(Ok(st.1))
+                                    }
+                                };
+                                match action {
+                                    None => {
+                                        fin_ctx.emit_snap(
+                                            &item,
+                                            GrabState::BackingOff,
+                                            cur_attempts,
+                                            course_start,
+                                            "等待新秘钥同步…".into(),
+                                        );
+                                        Duration::from_millis(250)
+                                    }
+                                    Some(Err(_)) => {
+                                        let reason = format!("秘钥刷新后仍校验失败: {}", cls.reason);
+                                        emit(GrabEvent::Log(format!(
+                                            "✖ 《{}》停止：{reason}",
+                                            item.course.display_name()
+                                        )));
+                                        fin_ctx
+                                            .finalize(&item, GrabState::Failed, course_start, reason, false)
+                                            .await;
+                                        return;
+                                    }
+                                    Some(Ok(attempt_no)) => {
+                                        emit(GrabEvent::Log(format!(
+                                            "↻ 《{}》触发秘钥校验失败（{}），自动刷新 secretVal（第 {attempt_no}/2 次）",
+                                            item.course.display_name(),
+                                            cls.reason
+                                        )));
+                                        if let Ok(Ok(map)) = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            client.refresh_course_secrets(std::slice::from_ref(&cur_course)),
+                                        )
+                                        .await
+                                        {
+                                            if let Some(fresh) = map.get(&cur_course.course_id) {
+                                                let mut cm = course_map.write().await;
+                                                if let Some(entry) = cm.get_mut(&cur_course.course_id) {
+                                                    entry.merge_fresh_from(fresh);
+                                                    let mut single = HashMap::new();
+                                                    single.insert(cur_course.course_id.clone(), entry.clone());
+                                                    drop(cm);
+                                                    emit(GrabEvent::CoursesRefreshed(single));
+                                                }
+                                            }
+                                        }
+                                        fin_ctx.emit_snap(
+                                            &item,
+                                            GrabState::BackingOff,
+                                            cur_attempts,
+                                            course_start,
+                                            "已尝试刷新 secretVal，重试中…".into(),
+                                        );
+                                        Duration::from_millis(100)
+                                    }
+                                }
+                            }
                             ResponseDecision::SessionExpired => {
-                                fin_ctx.finalize(&item, GrabState::Failed, course_start, cls.reason).await;
+                                fin_ctx
+                                    .finalize(&item, GrabState::Failed, course_start, cls.reason, false)
+                                    .await;
                                 if !session_expired.swap(true, Ordering::SeqCst) {
                                     emit(GrabEvent::Log("⚠ 检测到登录态失效，已停止所有抢课任务。".into()));
                                     stop_flag.store(true, Ordering::SeqCst);
@@ -531,25 +855,37 @@ async fn run_inner(
                             }
                             ResponseDecision::TerminalFailure => {
                                 emit(GrabEvent::Log(format!("✖ 《{}》停止：{}", item.course.display_name(), cls.reason)));
-                                fin_ctx.finalize(&item, GrabState::Failed, course_start, cls.reason).await;
+                                fin_ctx
+                                    .finalize(&item, GrabState::Failed, course_start, cls.reason, false)
+                                    .await;
                                 return;
                             }
                             ResponseDecision::RateLimited | ResponseDecision::Retry => {
+                                let in_grace = has_scheduled_start
+                                    && launch_instant.elapsed() < Duration::from_secs(3);
                                 if cls.is_unknown {
-                                    let mut unk = unknown_state.lock().await;
-                                    if unk.0 == cls.reason {
-                                        unk.1 += 1;
-                                    } else {
-                                        unk.0 = cls.reason.clone();
-                                        unk.1 = 1;
-                                    }
-                                    let cnt = unk.1;
-                                    drop(unk);
-                                    if cnt >= config.unknown_response_limit {
-                                        fin_ctx
-                                            .finalize(&item, GrabState::Failed, course_start, format!("连续未知响应({cnt}次): {}", cls.reason))
-                                            .await;
-                                        return;
+                                    if !in_grace {
+                                        let mut unk = unknown_state.lock().await;
+                                        if unk.0 == cls.reason {
+                                            unk.1 += 1;
+                                        } else {
+                                            unk.0 = cls.reason.clone();
+                                            unk.1 = 1;
+                                        }
+                                        let cnt = unk.1;
+                                        drop(unk);
+                                        if cnt >= config.unknown_response_limit {
+                                            fin_ctx
+                                                .finalize(
+                                                    &item,
+                                                    GrabState::Failed,
+                                                    course_start,
+                                                    format!("连续未知响应({cnt}次): {}", cls.reason),
+                                                    false,
+                                                )
+                                                .await;
+                                            return;
+                                        }
                                     }
                                 } else {
                                     let mut unk = unknown_state.lock().await;
@@ -557,12 +893,21 @@ async fn run_inner(
                                     unk.1 = 0;
                                 }
 
-                                retry_num += 1;
                                 let (dur, next_st) = if cls.decision == ResponseDecision::RateLimited {
+                                    rl_streak = rl_streak.saturating_add(1);
                                     let secs = cls.retry_after_sec.map(|s| s.min(5.0)).unwrap_or_else(|| {
-                                        (0.25 * 2f64.powi((retry_num.saturating_sub(1)).min(3) as i32)).min(2.0)
+                                        (0.25 * 2f64.powi((rl_streak.saturating_sub(1)).min(3) as i32)).min(2.0)
                                     });
-                                    (Duration::from_secs_f64(secs), GrabState::BackingOff)
+                                    let d = Duration::from_secs_f64(secs);
+                                    let target_ms = (run_start.elapsed() + d).as_millis() as u64;
+                                    global_backoff_until_ms.fetch_max(target_ms, Ordering::SeqCst);
+                                    (d, GrabState::BackingOff)
+                                } else if attempt.error.is_some() {
+                                    let base_ms = (100u64
+                                        .saturating_mul(1u64 << net_err_streak.saturating_sub(1).min(4)))
+                                    .min(1000);
+                                    let jitter = rand::thread_rng().gen_range(0..=50u64);
+                                    (Duration::from_millis(base_ms + jitter), GrabState::BackingOff)
                                 } else {
                                     let (lo, hi) = if cur_mode == GrabMode::Scavenge {
                                         (config.scavenge_interval_min_ms, config.scavenge_interval_max_ms.max(config.scavenge_interval_min_ms))
@@ -570,8 +915,7 @@ async fn run_inner(
                                         (config.rush_interval_min_ms, config.rush_interval_max_ms.max(config.rush_interval_min_ms))
                                     };
                                     let ms = if lo == hi { lo } else { rand::thread_rng().gen_range(lo..=hi) };
-                                    let st = if attempt.error.is_some() { GrabState::BackingOff } else { GrabState::Racing };
-                                    (Duration::from_millis(ms), st)
+                                    (Duration::from_millis(ms), GrabState::Racing)
                                 };
                                 fin_ctx.emit_snap(&item, next_st, cur_attempts, course_start, cls.reason);
                                 dur
@@ -591,7 +935,7 @@ async fn run_inner(
 
             if !done_set.lock().await.contains(&cid) {
                 fin_ctx
-                    .finalize(&item, GrabState::Cancelled, course_start, "已停止".into())
+                    .finalize(&item, GrabState::Cancelled, course_start, "已停止".into(), false)
                     .await;
             }
         }));
@@ -701,6 +1045,7 @@ mod tests {
             scavenge_interval_max_ms: 25,
             auto_confirm_301: true,
             conflict_aware_pruning: true,
+            verify_success_via_selected: false,
             ..Default::default()
         };
         let _h = ConcurrentGrabEngine::spawn(client, cfg, vec![high, low, c301, cfull], vec![], move |ev| {
@@ -746,5 +1091,244 @@ mod tests {
             }
         }
         assert_eq!(res.unwrap()[0].state, GrabState::Cancelled);
+    }
+
+    type SelectFn = Arc<dyn Fn(&Course, bool) -> AttemptResult + Send + Sync>;
+    type RefreshFn = Arc<dyn Fn(&[Course]) -> Result<HashMap<String, Course>, String> + Send + Sync>;
+
+    struct AdvancedMockClient {
+        on_select: SelectFn,
+        on_selected: Arc<dyn Fn() -> Result<Vec<Course>, String> + Send + Sync>,
+        on_refresh: RefreshFn,
+    }
+
+    #[async_trait]
+    impl CourseApiClient for AdvancedMockClient {
+        async fn fetch_captcha(&self) -> Result<(String, String), String> { Ok(("".into(), "".into())) }
+        async fn login(&self, _: &str, _: &str, _: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> { unimplemented!() }
+        async fn login_with_token(&self, _: &str, _: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> { unimplemented!() }
+        async fn set_batch(&self, b: &BatchInfo) -> Result<BatchInfo, String> { Ok(b.clone()) }
+        async fn sync_server_time(&self) -> Result<f64, String> { Ok(0.0) }
+        async fn search_courses(&self, _: &CourseQuery<'_>) -> Result<(Vec<Course>, usize), String> { Ok((vec![], 0)) }
+        async fn get_selected_courses(&self) -> Result<Vec<Course>, String> { (self.on_selected)() }
+        async fn get_server_favorites(&self) -> Result<Vec<Course>, String> { Ok(vec![]) }
+        async fn add_server_favorite(&self, _: &Course) -> Result<(bool, String), String> { Ok((true, "".into())) }
+        async fn remove_server_favorite(&self, _: &Course) -> Result<(bool, String), String> { Ok((true, "".into())) }
+        async fn select_course_once(&self, c: &Course, _: GrabChannel, confirm: bool) -> AttemptResult {
+            (self.on_select)(c, confirm)
+        }
+        async fn drop_course(&self, _: &Course) -> Result<(bool, String), String> { Ok((true, "".into())) }
+        async fn refresh_course_secrets(&self, cs: &[Course]) -> Result<HashMap<String, Course>, String> {
+            (self.on_refresh)(cs)
+        }
+        async fn check_alive(&self) -> bool { true }
+    }
+
+    #[tokio::test]
+    async fn test_async_queue_verification_and_false_positive_retry() {
+        let high_calls = Arc::new(AtomicU32::new(0));
+        let confirmed_high = Arc::new(AtomicBool::new(false));
+
+        let hc = high_calls.clone();
+        let ch = confirmed_high.clone();
+        let ch2 = confirmed_high.clone();
+
+        let client = Arc::new(AdvancedMockClient {
+            on_select: Arc::new(move |c, _| {
+                if c.course_id == "HIGH" {
+                    let n = hc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n >= 2 {
+                        ch.store(true, Ordering::SeqCst);
+                    }
+                    AttemptResult {
+                        status_code: Some(200),
+                        body: json!({"code": 200, "msg": "已进入选课队列，请稍后"}).to_string(),
+                        error: None,
+                        retry_after_sec: None,
+                    }
+                } else {
+                    AttemptResult {
+                        status_code: Some(500),
+                        body: json!({"code": 500, "msg": "系统繁忙"}).to_string(),
+                        error: None,
+                        retry_after_sec: None,
+                    }
+                }
+            }),
+            on_selected: Arc::new(move || {
+                if ch2.load(Ordering::SeqCst) {
+                    Ok(vec![Course { course_id: "HIGH".into(), ..Default::default() }])
+                } else {
+                    Ok(vec![])
+                }
+            }),
+            on_refresh: Arc::new(|_| Ok(HashMap::new())),
+        });
+
+        let mut high = GrabItem::new(
+            Course { course_id: "HIGH".into(), course_name: "High".into(), time_slots: vec![slot(2, 5, 6)], ..Default::default() },
+            GrabChannel::Direct,
+        );
+        high.priority = 100;
+        let mut low = GrabItem::new(
+            Course { course_id: "LOW".into(), course_name: "Low".into(), time_slots: vec![slot(2, 5, 6)], ..Default::default() },
+            GrabChannel::Direct,
+        );
+        low.priority = 50;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg = GrabConfig {
+            mode: GrabMode::Rush,
+            max_concurrency: 4,
+            lanes_per_course: 1,
+            rush_interval_min_ms: 20,
+            rush_interval_max_ms: 30,
+            conflict_aware_pruning: true,
+            verify_success_via_selected: true,
+            ..Default::default()
+        };
+        let _h = ConcurrentGrabEngine::spawn(client, cfg, vec![high, low], vec![], move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        let mut finished = None;
+        while let Some(ev) = rx.recv().await {
+            if let GrabEvent::Finished(r) = ev {
+                finished = Some(r);
+                break;
+            }
+        }
+        assert!(high_calls.load(Ordering::SeqCst) >= 2);
+        let map: HashMap<String, GrabState> = finished.unwrap().into_iter().map(|s| (s.course_id, s.state)).collect();
+        assert_eq!(map.get("HIGH"), Some(&GrabState::Succeeded));
+        assert_eq!(map.get("LOW"), Some(&GrabState::SkippedConflict));
+    }
+
+    #[tokio::test]
+    async fn test_secret_refresh_on_param_error() {
+        let refresh_calls = Arc::new(AtomicU32::new(0));
+        let rc = refresh_calls.clone();
+        let client = Arc::new(AdvancedMockClient {
+            on_select: Arc::new(|c, _| {
+                if c.secret_val == "new_secret" {
+                    AttemptResult {
+                        status_code: Some(200),
+                        body: json!({"code": 200, "msg": "选课成功"}).to_string(),
+                        error: None,
+                        retry_after_sec: None,
+                    }
+                } else {
+                    AttemptResult {
+                        status_code: Some(200),
+                        body: json!({"code": 500, "msg": "参数校验不通过"}).to_string(),
+                        error: None,
+                        retry_after_sec: None,
+                    }
+                }
+            }),
+            on_selected: Arc::new(|| Ok(vec![])),
+            on_refresh: Arc::new(move |cs| {
+                // First call is pre-launch refresh (returns stale value); second call is mid-race NeedSecretRefresh.
+                let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut m = HashMap::new();
+                for c in cs {
+                    let mut fresh = c.clone();
+                    fresh.secret_val = if n >= 2 { "new_secret".into() } else { "old_secret".into() };
+                    m.insert(c.course_id.clone(), fresh);
+                }
+                Ok(m)
+            }),
+        });
+
+        let it = GrabItem::new(
+            Course { course_id: "S1".into(), course_name: "SecTest".into(), secret_val: "old_secret".into(), time_slots: vec![slot(1, 1, 2)], ..Default::default() },
+            GrabChannel::Direct,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg = GrabConfig {
+            lanes_per_course: 1,
+            rush_interval_min_ms: 15,
+            rush_interval_max_ms: 20,
+            verify_success_via_selected: false,
+            ..Default::default()
+        };
+        let _h = ConcurrentGrabEngine::spawn(client, cfg, vec![it], vec![], move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        let mut saw_refreshed = false;
+        let mut finished = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GrabEvent::CoursesRefreshed(m) if m.get("S1").map(|c| c.secret_val.as_str()) == Some("new_secret") => {
+                    saw_refreshed = true;
+                }
+                GrabEvent::Finished(r) => {
+                    finished = Some(r);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(refresh_calls.load(Ordering::SeqCst) >= 2);
+        assert!(saw_refreshed);
+        assert_eq!(finished.unwrap()[0].state, GrabState::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn test_scheduled_grace_window_ignores_early_unknown() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let cc = calls.clone();
+        let client = Arc::new(AdvancedMockClient {
+            on_select: Arc::new(move |_, _| {
+                let n = cc.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 8 {
+                    AttemptResult {
+                        status_code: Some(200),
+                        body: json!({"code": 500, "msg": "未知的早到文案XYZ"}).to_string(),
+                        error: None,
+                        retry_after_sec: None,
+                    }
+                } else {
+                    AttemptResult {
+                        status_code: Some(200),
+                        body: json!({"code": 200, "msg": "选课成功"}).to_string(),
+                        error: None,
+                        retry_after_sec: None,
+                    }
+                }
+            }),
+            on_selected: Arc::new(|| Ok(vec![])),
+            on_refresh: Arc::new(|_| Ok(HashMap::new())),
+        });
+
+        let it = GrabItem::new(
+            Course { course_id: "G1".into(), course_name: "Grace".into(), time_slots: vec![slot(3, 1, 2)], ..Default::default() },
+            GrabChannel::Direct,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg = GrabConfig {
+            lanes_per_course: 1,
+            rush_interval_min_ms: 10,
+            rush_interval_max_ms: 15,
+            unknown_response_limit: 3,
+            scheduled_start_ts: Some(now_epoch_sec() - 0.1),
+            prelaunch_ms: 0,
+            verify_success_via_selected: false,
+            ..Default::default()
+        };
+        let _h = ConcurrentGrabEngine::spawn(client, cfg, vec![it], vec![], move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        let mut finished = None;
+        while let Some(ev) = rx.recv().await {
+            if let GrabEvent::Finished(r) = ev {
+                finished = Some(r);
+                break;
+            }
+        }
+        assert!(calls.load(Ordering::SeqCst) >= 9);
+        assert_eq!(finished.unwrap()[0].state, GrabState::Succeeded);
     }
 }

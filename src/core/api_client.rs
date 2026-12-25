@@ -5,14 +5,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chrono::NaiveDateTime;
+use chrono::{FixedOffset, NaiveDateTime, TimeZone};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::cookie::Jar;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ORIGIN, REFERER, USER_AGENT};
+use reqwest::Url;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::core::crypto::{encrypt_password, extract_aes_key, extract_default_batch_json};
+use crate::core::response_classifier::is_session_expired_msg;
 use crate::models::{AttemptResult, BatchInfo, Course, GrabChannel, StudentInfo};
 
 pub const DEFAULT_BASE_URL: &str = "https://icourses.jlu.edu.cn";
@@ -185,6 +188,11 @@ fn parse_server_time_ms(val: &Value) -> Option<f64> {
             }
             for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"] {
                 if let Ok(naive) = NaiveDateTime::parse_from_str(t, fmt) {
+                    if let Some(cst) = FixedOffset::east_opt(8 * 3600) {
+                        if let Some(dt) = cst.from_local_datetime(&naive).single() {
+                            return Some(dt.timestamp_millis() as f64);
+                        }
+                    }
                     if let Some(local_dt) = naive.and_local_timezone(chrono::Local).single() {
                         return Some(local_dt.timestamp_millis() as f64);
                     }
@@ -233,7 +241,6 @@ struct SessionState {
     aes_key: String,
     default_batch_id: String,
     token: String,
-    custom_cookie: String,
     campus_code: String,
     discovered_menus: Vec<(String, String)>,
     current_batch: Option<BatchInfo>,
@@ -244,15 +251,18 @@ struct SessionState {
 pub struct JluApiClient {
     base_url: String,
     http: reqwest::Client,
+    cookie_jar: Arc<Jar>,
     state: Arc<RwLock<SessionState>>,
 }
 
 impl JluApiClient {
     pub fn new(base_url: &str, verify_ssl: bool) -> Self {
+        let cookie_jar = Arc::new(Jar::default());
         let http = reqwest::Client::builder()
-            .cookie_store(true)
+            .cookie_provider(cookie_jar.clone())
             .danger_accept_invalid_certs(!verify_ssl)
-            .timeout(Duration::from_secs(8))
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
             .pool_max_idle_per_host(64)
             .user_agent(DEFAULT_UA)
             .build()
@@ -264,18 +274,78 @@ impl JluApiClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             http,
+            cookie_jar,
             state: Arc::new(RwLock::new(SessionState {
                 uuid: String::new(),
                 aes_key: String::new(),
                 default_batch_id: String::new(),
                 token: String::new(),
-                custom_cookie: String::new(),
                 campus_code: String::new(),
                 discovered_menus: Vec::new(),
                 current_batch: None,
                 urlmaps,
             })),
         }
+    }
+
+    fn sync_auth_cookie(&self, token: &str) {
+        let Ok(url) = Url::parse(&self.base_url) else {
+            return;
+        };
+        let secure = if url.scheme() == "https" { "; Secure" } else { "" };
+        let cookie = if token.is_empty() {
+            format!("Authorization=; Path=/; Max-Age=0{secure}")
+        } else {
+            format!("Authorization={token}; Path=/{secure}")
+        };
+        self.cookie_jar.add_cookie_str(&cookie, &url);
+    }
+
+    fn apply_custom_cookies(&self, raw_cookie: &str) {
+        let Ok(url) = Url::parse(&self.base_url) else {
+            return;
+        };
+        for part in raw_cookie.split(';') {
+            let pair = part.trim();
+            if pair.is_empty() || !pair.contains('=') {
+                continue;
+            }
+            self.cookie_jar.add_cookie_str(&format!("{pair}; Path=/"), &url);
+        }
+    }
+
+    async fn send_with_retry<F, Fut>(
+        &self,
+        max_attempts: usize,
+        err_prefix: &str,
+        mut make_req: F,
+    ) -> Result<reqwest::Response, String>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    {
+        let attempts = max_attempts.max(1);
+        let mut last_err = String::new();
+        for attempt in 1..=attempts {
+            match make_req().await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if matches!(code, 502..=504) && attempt < attempts {
+                        last_err = format!("{err_prefix}（HTTP {code}）");
+                        tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    last_err = format!("{err_prefix}: {e}");
+                    if attempt < attempts {
+                        tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     async fn build_headers(&self, referer: Option<String>, include_batch: bool) -> HeaderMap {
@@ -302,11 +372,6 @@ impl JluApiClient {
                         h.insert("batchId", bv);
                     }
                 }
-            }
-        }
-        if !st.custom_cookie.is_empty() {
-            if let Ok(cv) = HeaderValue::from_str(&st.custom_cookie) {
-                h.insert(COOKIE, cv);
             }
         }
         h
@@ -337,12 +402,10 @@ impl JluApiClient {
         let url = format!("{}/xsxk/profile/index.html", self.base_url);
         let headers = self.build_headers(None, false).await;
         let html = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| format!("连接选课登录页失败: {e}"))?
+            .send_with_retry(3, "连接选课登录页失败", || {
+                self.http.get(&url).headers(headers.clone()).send()
+            })
+            .await?
             .text()
             .await
             .map_err(|e| format!("读取登录页失败: {e}"))?;
@@ -397,13 +460,14 @@ impl CourseApiClient for JluApiClient {
         let headers = self.build_headers(None, false).await;
         let url = format!("{}/xsxk/auth/captcha", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .form(&Vec::<(&str, &str)>::new())
-            .send()
-            .await
-            .map_err(|e| format!("获取验证码请求失败: {e}"))?;
+            .send_with_retry(3, "获取验证码请求失败", || {
+                self.http
+                    .post(&url)
+                    .headers(headers.clone())
+                    .form(&Vec::<(&str, &str)>::new())
+                    .send()
+            })
+            .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -461,6 +525,7 @@ impl CourseApiClient for JluApiClient {
         let payload = &v["data"];
         let token = payload.get("token").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let (student, batches) = Self::parse_student_and_batches(payload);
+        self.sync_auth_cookie(&token);
         {
             let mut st = self.state.write().await;
             st.token = token;
@@ -474,10 +539,11 @@ impl CourseApiClient for JluApiClient {
     async fn login_with_token(&self, token: &str, cookie: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> {
         let cleaned = sanitize_token(token)?;
         let cleaned_cookie = sanitize_header_line(cookie)?;
+        self.apply_custom_cookies(&cleaned_cookie);
+        self.sync_auth_cookie(&cleaned);
         {
             let mut st = self.state.write().await;
             st.token = cleaned;
-            st.custom_cookie = cleaned_cookie;
         }
         let _ = self.ensure_profile_metadata().await;
 
@@ -529,6 +595,7 @@ impl CourseApiClient for JluApiClient {
             }
         }
         self.state.write().await.token.clear();
+        self.sync_auth_cookie("");
         Err(format!("Token 登录失败：{last_err}"))
     }
 
@@ -536,13 +603,14 @@ impl CourseApiClient for JluApiClient {
         let headers = self.build_headers(None, false).await;
         let url = format!("{}/xsxk/elective/user", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .form(&[("batchId", batch.batch_id.as_str())])
-            .send()
-            .await
-            .map_err(|e| format!("设置选课批次失败: {e}"))?;
+            .send_with_retry(3, "设置选课批次失败", || {
+                self.http
+                    .post(&url)
+                    .headers(headers.clone())
+                    .form(&[("batchId", batch.batch_id.as_str())])
+                    .send()
+            })
+            .await?;
         let text = resp.text().await.unwrap_or_default();
         let v = Self::parse_json(&text, "设置选课批次")?;
         if Self::code_of(&v) != 200 {
@@ -551,38 +619,71 @@ impl CourseApiClient for JluApiClient {
         }
 
         let mut enriched = batch.clone();
+        let token_snapshot = self.state.read().await.token.clone();
+        if !token_snapshot.is_empty() {
+            self.sync_auth_cookie(&token_snapshot);
+        }
         self.state.write().await.current_batch = Some(enriched.clone());
+
+        if enriched.batch_type != "02" && enriched.need_confirm && !enriched.is_confirmed {
+            let confirm_url = format!("{}/xsxk/elective/batch/confirm", self.base_url);
+            let ch = self.build_headers(None, false).await;
+            let cresp = self
+                .send_with_retry(3, "确认轮次须知失败", || {
+                    self.http
+                        .post(&confirm_url)
+                        .headers(ch.clone())
+                        .form(&[("batchId", enriched.batch_id.as_str())])
+                        .send()
+                })
+                .await?;
+            let ctext = cresp.text().await.unwrap_or_default();
+            let cv = Self::parse_json(&ctext, "确认轮次须知")?;
+            if Self::code_of(&cv) != 200 {
+                let msg = cv.get("msg").and_then(|x| x.as_str()).unwrap_or("轮次须知确认失败");
+                return Err(format!("轮次须知确认失败：{msg}"));
+            }
+            enriched.is_confirmed = true;
+            self.state.write().await.current_batch = Some(enriched.clone());
+        }
 
         let grab_url = format!("{}/xsxk/elective/grablessons?batchId={}", self.base_url, batch.batch_id);
         let headers2 = self.build_headers(None, true).await;
-        if let Ok(r) = self.http.get(&grab_url).headers(headers2).send().await {
-            if let Ok(html) = r.text().await {
-                let extracted = parse_urlmaps(&html);
-                let menus = parse_menu_list(&html);
-                let campus = parse_current_campus(&html);
+        if let Ok(r) = self
+            .send_with_retry(3, "拉取选课页面失败", || {
+                self.http.get(&grab_url).headers(headers2.clone()).send()
+            })
+            .await
+        {
+            if r.url().path().contains("grablessons") {
+                if let Ok(html) = r.text().await {
+                    let extracted = parse_urlmaps(&html);
+                    let menus = parse_menu_list(&html);
+                    let campus = parse_current_campus(&html);
 
-                {
-                    let mut st = self.state.write().await;
-                    if !extracted.is_empty() {
-                        st.urlmaps.extend(extracted);
+                    {
+                        let mut st = self.state.write().await;
+                        if !extracted.is_empty() {
+                            st.urlmaps.extend(extracted);
+                        }
+                        if let Some(code) = campus {
+                            st.campus_code = code;
+                        }
+                        if !menus.is_empty() {
+                            st.discovered_menus = menus.clone();
+                        }
                     }
-                    if let Some(code) = campus {
-                        st.campus_code = code;
-                    }
-                    if !menus.is_empty() {
-                        st.discovered_menus = menus.clone();
-                    }
-                }
 
-                for (code, name) in menus {
-                    if !enriched.clazz_type_list.iter().any(|c| c == &code) {
-                        enriched.clazz_type_list.push(code.clone());
+                    for (code, name) in menus {
+                        if !enriched.clazz_type_list.iter().any(|c| c == &code) {
+                            enriched.clazz_type_list.push(code.clone());
+                        }
+                        if !name.is_empty() {
+                            enriched.custom_type_names.insert(code, name);
+                        }
                     }
-                    if !name.is_empty() {
-                        enriched.custom_type_names.insert(code, name);
-                    }
+                    self.state.write().await.current_batch = Some(enriched.clone());
                 }
-                self.state.write().await.current_batch = Some(enriched.clone());
             }
         }
         Ok(enriched)
@@ -594,13 +695,14 @@ impl CourseApiClient for JluApiClient {
         let url = format!("{}/xsxk/web/now", self.base_url);
         let t0 = now_epoch_ms();
         let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .form(&Vec::<(&str, &str)>::new())
-            .send()
-            .await
-            .map_err(|e| format!("同步服务器时间失败: {e}"))?;
+            .send_with_retry(3, "同步服务器时间失败", || {
+                self.http
+                    .post(&url)
+                    .headers(headers.clone())
+                    .form(&Vec::<(&str, &str)>::new())
+                    .send()
+            })
+            .await?;
         let text = resp.text().await.unwrap_or_default();
         let t1 = now_epoch_ms();
         let v = Self::parse_json(&text, "同步服务器时间")?;
@@ -696,13 +798,14 @@ impl CourseApiClient for JluApiClient {
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
         let url = format!("{}/xsxk/elective/select", self.base_url);
         let text = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .form(&Vec::<(&str, &str)>::new())
-            .send()
-            .await
-            .map_err(|e| format!("读取已选课程失败: {e}"))?
+            .send_with_retry(3, "读取已选课程失败", || {
+                self.http
+                    .post(&url)
+                    .headers(headers.clone())
+                    .form(&Vec::<(&str, &str)>::new())
+                    .send()
+            })
+            .await?
             .text()
             .await
             .unwrap_or_default();
@@ -722,13 +825,14 @@ impl CourseApiClient for JluApiClient {
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
         let url = format!("{}/xsxk/sc/clazz/list", self.base_url);
         let text = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .form(&Vec::<(&str, &str)>::new())
-            .send()
-            .await
-            .map_err(|e| format!("读取官网收藏失败: {e}"))?
+            .send_with_retry(3, "读取官网收藏失败", || {
+                self.http
+                    .post(&url)
+                    .headers(headers.clone())
+                    .form(&Vec::<(&str, &str)>::new())
+                    .send()
+            })
+            .await?
             .text()
             .await
             .unwrap_or_default();
@@ -828,41 +932,67 @@ impl CourseApiClient for JluApiClient {
         if confirm && !use_fav {
             form.push(("isConfirm", "1"));
         }
-        let is_pre_batch = {
+        let (is_pre_batch, batch_id) = {
             let st = self.state.read().await;
-            st.current_batch
+            let pre = st
+                .current_batch
                 .as_ref()
                 .map(|b| b.type_code == "01")
-                .unwrap_or(false)
+                .unwrap_or(false);
+            let bid = st
+                .current_batch
+                .as_ref()
+                .map(|b| b.batch_id.clone())
+                .unwrap_or_default();
+            (pre, bid)
         };
+        if !use_fav && (is_pre_batch || !course.test_clazz_id.is_empty()) && !batch_id.is_empty() {
+            form.push(("batchId", batch_id.as_str()));
+        }
         if !use_fav && is_pre_batch {
             form.push(("chooseVolunteer", "1"));
         }
 
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
-        match self.http.post(&url).headers(headers).form(&form).send().await {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let retry_after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<f64>().ok())
-                    .filter(|&n| n > 0.0);
-                let body = resp.text().await.unwrap_or_default();
-                AttemptResult {
-                    status_code: Some(status),
-                    body,
-                    error: None,
-                    retry_after_sec: retry_after,
-                }
+        let mut resp = match self.http.post(&url).headers(headers.clone()).form(&form).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return AttemptResult {
+                    status_code: None,
+                    body: String::new(),
+                    error: Some(e.to_string()),
+                    retry_after_sec: None,
+                };
             }
-            Err(e) => AttemptResult {
-                status_code: None,
-                body: String::new(),
-                error: Some(e.to_string()),
-                retry_after_sec: None,
-            },
+        };
+
+        if !use_fav && resp.status().as_u16() == 404 && url.ends_with("/xsxk/elective/clazz/add") {
+            let fallback_url = format!("{}/xsxk/elective/jlu/clazz/add", self.base_url);
+            if let Ok(r2) = self.http.post(&fallback_url).headers(headers).form(&form).send().await {
+                if r2.status().as_u16() != 404 {
+                    self.state
+                        .write()
+                        .await
+                        .urlmaps
+                        .insert("/elective/clazz/add".into(), "/elective/jlu/clazz/add".into());
+                }
+                resp = r2;
+            }
+        }
+
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|&n| n > 0.0);
+        let body = resp.text().await.unwrap_or_default();
+        AttemptResult {
+            status_code: Some(status),
+            body,
+            error: None,
+            retry_after_sec: retry_after,
         }
     }
 
@@ -897,9 +1027,9 @@ impl CourseApiClient for JluApiClient {
 
     async fn refresh_course_secrets(&self, courses: &[Course]) -> Result<HashMap<String, Course>, String> {
         let mut out = HashMap::new();
-        let fav_map: HashMap<String, Course> = self
-            .get_server_favorites()
-            .await
+        let fav_res = self.get_server_favorites().await;
+        let fav_ok = fav_res.is_ok();
+        let fav_map: HashMap<String, Course> = fav_res
             .unwrap_or_default()
             .into_iter()
             .map(|c| (c.course_id.clone(), c))
@@ -908,7 +1038,9 @@ impl CourseApiClient for JluApiClient {
 
         for c in courses {
             if let Some(f) = fav_map.get(&c.course_id) {
-                out.insert(c.course_id.clone(), f.clone());
+                let mut fresh = f.clone();
+                fresh.is_favorited = true;
+                out.insert(c.course_id.clone(), fresh);
                 continue;
             }
             let ctype = if c.teaching_class_type.is_empty() {
@@ -929,7 +1061,7 @@ impl CourseApiClient for JluApiClient {
                 let q = CourseQuery {
                     teaching_class_type: &ctype,
                     page: 1,
-                    page_size: 50,
+                    page_size: 100,
                     keyword: &kw,
                     ..Default::default()
                 };
@@ -940,11 +1072,37 @@ impl CourseApiClient for JluApiClient {
                     .unwrap_or_default();
                 cache.insert(key.clone(), found);
             }
-            if let Some(hit) = cache
+            let mut hit = cache
                 .get(&key)
                 .and_then(|list| list.iter().find(|x| x.course_id == c.course_id))
-            {
-                out.insert(c.course_id.clone(), hit.clone());
+                .cloned();
+            if hit.is_none() && ctype != "ALLKC" {
+                let all_key = ("ALLKC".to_string(), kw.clone());
+                if !cache.contains_key(&all_key) {
+                    let q = CourseQuery {
+                        teaching_class_type: "ALLKC",
+                        page: 1,
+                        page_size: 100,
+                        keyword: &kw,
+                        ..Default::default()
+                    };
+                    let found = self
+                        .search_courses(&q)
+                        .await
+                        .map(|(cs, _)| cs)
+                        .unwrap_or_default();
+                    cache.insert(all_key.clone(), found);
+                }
+                hit = cache
+                    .get(&all_key)
+                    .and_then(|list| list.iter().find(|x| x.course_id == c.course_id))
+                    .cloned();
+            }
+            if let Some(mut fresh) = hit {
+                if fav_ok {
+                    fresh.is_favorited = false;
+                }
+                out.insert(c.course_id.clone(), fresh);
             }
         }
         Ok(out)
@@ -959,13 +1117,10 @@ impl CourseApiClient for JluApiClient {
             vec![("batchId", batch_id)]
         };
         let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| format!("获取学生学分信息失败: {e}"))?;
+            .send_with_retry(3, "获取学生学分信息失败", || {
+                self.http.post(&url).headers(headers.clone()).form(&form).send()
+            })
+            .await?;
         let text = resp.text().await.unwrap_or_default();
         let v = Self::parse_json(&text, "获取学生学分信息")?;
         if Self::code_of(&v) != 200 {
@@ -1002,7 +1157,17 @@ impl CourseApiClient for JluApiClient {
             return false;
         }
         match serde_json::from_str::<Value>(&text) {
-            Ok(v) => !matches!(Self::code_of(&v), 401..=403),
+            Ok(v) => {
+                if matches!(Self::code_of(&v), 401..=403) {
+                    return false;
+                }
+                if let Some(msg) = v.get("msg").and_then(|x| x.as_str()) {
+                    if is_session_expired_msg(msg) {
+                        return false;
+                    }
+                }
+                true
+            }
             Err(_) => true,
         }
     }
@@ -1168,5 +1333,112 @@ mod tests {
         assert_eq!(menus[1], ("TSJYHXKC".into(), "通识教育核心课".into()));
         assert_eq!(menus[2], ("MYLKC".into(), "美育类课程".into()));
         assert_eq!(parse_current_campus(html).as_deref(), Some("01"));
+    }
+
+    #[tokio::test]
+    async fn test_batch_confirm_auth_cookie_add_fallback_and_check_alive() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let saw_auth_cookie = Arc::new(AtomicBool::new(false));
+        let confirm_called = Arc::new(AtomicBool::new(false));
+        let jlu_add_called = Arc::new(AtomicBool::new(false));
+
+        let c_cookie = saw_auth_cookie.clone();
+        let c_confirm = confirm_called.clone();
+        let c_jlu = jlu_add_called.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c_cookie = c_cookie.clone();
+                let c_confirm = c_confirm.clone();
+                let c_jlu = c_jlu.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (status_line, ctype, body) = if path.starts_with("/xsxk/profile/index.html") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            r#"<script>loginVue.loginForm.aesKey = "MWMqg2tPcDkxcm11"; var batch = {"code":"B2"};</script>"#.to_string(),
+                        )
+                    } else if path.starts_with("/xsxk/elective/user") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "code": 200,
+                                "data": {
+                                    "student": {
+                                        "XH": "20240002",
+                                        "XM": "验证同学",
+                                        "electiveBatchList": [
+                                            {"code":"B2","name":"需确认批次","canSelect":"1","typeCode":"02","batchType":"01","needConfirm":"1","isConfirmed":"0"}
+                                        ]
+                                    }
+                                }
+                            }).to_string(),
+                        )
+                    } else if path.starts_with("/xsxk/elective/batch/confirm") {
+                        c_confirm.store(true, Ordering::SeqCst);
+                        ("200 OK", "application/json", json!({"code": 200, "msg": "ok"}).to_string())
+                    } else if path.starts_with("/xsxk/elective/grablessons") {
+                        let has_cookie = req.lines().any(|l| {
+                            l.to_ascii_lowercase().starts_with("cookie:")
+                                && l.contains("Authorization=tok999")
+                        });
+                        if has_cookie {
+                            c_cookie.store(true, Ordering::SeqCst);
+                        }
+                        ("200 OK", "text/html", "<html>grablessons</html>".to_string())
+                    } else if path.starts_with("/xsxk/elective/clazz/add") {
+                        ("404 Not Found", "application/json", json!({"code": 404, "msg": "not found"}).to_string())
+                    } else if path.starts_with("/xsxk/elective/jlu/clazz/add") {
+                        c_jlu.store(true, Ordering::SeqCst);
+                        ("200 OK", "application/json", json!({"code": 200, "msg": "已进入选课队列"}).to_string())
+                    } else if path.starts_with("/xsxk/sc/clazz/list") {
+                        ("200 OK", "application/json", json!({"code": 500, "msg": "Token已失效"}).to_string())
+                    } else {
+                        ("200 OK", "application/json", json!({"code": 404, "msg": "not found"}).to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {ctype}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = JluApiClient::new(&format!("http://{addr}"), false);
+        let (_st, batches) = client.login_with_token("tok999", "route=sticky123").await.unwrap();
+        let enriched = client.set_batch(&batches[0]).await.unwrap();
+        assert!(confirm_called.load(Ordering::SeqCst));
+        assert!(enriched.is_confirmed);
+        assert!(saw_auth_cookie.load(Ordering::SeqCst));
+
+        let course = Course {
+            course_id: "JX1".into(),
+            teaching_class_type: "XGKC".into(),
+            secret_val: "sec".into(),
+            ..Default::default()
+        };
+        let r = client.select_course_once(&course, GrabChannel::Direct, false).await;
+        assert!(jlu_add_called.load(Ordering::SeqCst));
+        assert_eq!(r.status_code, Some(200));
+        assert!(r.body.contains("已进入选课队列"));
+
+        assert!(!client.check_alive().await);
     }
 }

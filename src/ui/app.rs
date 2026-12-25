@@ -1,6 +1,6 @@
 //! Root eframe::App orchestrating Tokio runtime, Login -> Batch -> M3 Tokyo Night Shell.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -146,6 +146,7 @@ impl SmartCourseApp {
         let login_state = LoginViewState {
             remember_user: settings.remember_username,
             remember_password: settings.remember_password,
+            verify_ssl: settings.verify_ssl,
             username: if settings.remember_username {
                 settings.last_username.clone()
             } else {
@@ -206,10 +207,14 @@ impl SmartCourseApp {
     }
 
     fn notify(&mut self, text: impl Into<String>, accent: Color32) {
+        self.notify_duration(text, accent, 5);
+    }
+
+    fn notify_duration(&mut self, text: impl Into<String>, accent: Color32, secs: u64) {
         self.snackbar = Some(Snackbar {
             text: text.into(),
             accent,
-            expires_at: Instant::now() + Duration::from_secs(5),
+            expires_at: Instant::now() + Duration::from_secs(secs),
         });
     }
 
@@ -633,6 +638,19 @@ impl SmartCourseApp {
                 }
                 AppEvent::FavoritesLoaded { auto_seed_demo, res } => match res {
                     Ok(favs) => {
+                        let fav_ids: HashSet<&str> =
+                            favs.iter().map(|c| c.course_id.as_str()).collect();
+                        let mut changed = false;
+                        for it in &mut self.grab_items {
+                            let is_fav = fav_ids.contains(it.course.course_id.as_str());
+                            if it.course.is_favorited != is_fav {
+                                it.course.is_favorited = is_fav;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.persist_queue();
+                        }
                         self.server_favorites = favs.clone();
                         if auto_seed_demo && self.grab_items.is_empty() {
                             for c in favs {
@@ -711,15 +729,37 @@ impl SmartCourseApp {
                 AppEvent::DropDone(Err(e)) => self.notify(format!("退选失败：{e}"), TN::ERROR),
                 AppEvent::AliveChecked(alive) => {
                     if !alive {
-                        self.notify("登录态可能已失效，请点击右上角「切换账号」重新登录。", TN::WARNING);
+                        self.notify_duration(
+                            "登录态可能已失效，请点击右上角「切换账号」重新登录。",
+                            TN::ERROR,
+                            15,
+                        );
+                        self.grab_state.push_log(
+                            "⚠ 心跳保活检测到登录态可能已失效，请尽快重新登录！",
+                        );
                     }
                 }
                 AppEvent::Grab(gev) => match gev {
                     GrabEvent::Snapshot(snap) => self.grab_state.upsert_snapshot(snap),
                     GrabEvent::Log(line) => self.grab_state.push_log(line),
                     GrabEvent::Countdown(rem) => self.grab_state.countdown_sec = Some(rem),
+                    GrabEvent::CoursesRefreshed(map) => {
+                        let mut changed = false;
+                        for it in &mut self.grab_items {
+                            if let Some(fresh) = map.get(&it.course.course_id) {
+                                it.course.merge_fresh_from(fresh);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.persist_queue();
+                        }
+                    }
+                    GrabEvent::ClockUpdated(offset) => {
+                        self.server_offset_ms = offset;
+                    }
                     GrabEvent::SessionExpired => {
-                        self.notify("登录态已失效，已停止所有抢课任务！", TN::ERROR);
+                        self.notify_duration("登录态已失效，已停止所有抢课任务！", TN::ERROR, 15);
                     }
                     GrabEvent::Finished(_) => {
                         self.grab_state.running = false;
@@ -1097,6 +1137,7 @@ impl SmartCourseApp {
                             self.settings.keepalive_interval_secs =
                                 self.settings.keepalive_interval_secs.clamp(30, 300);
                             self.search_state.page_size = self.settings.search_page_size;
+                            self.login_state.verify_ssl = self.settings.verify_ssl;
                             if self.active_client.is_none() {
                                 self.live_client = Arc::new(JluApiClient::new(
                                     DEFAULT_BASE_URL,
@@ -1144,6 +1185,7 @@ impl SmartCourseApp {
                             self.settings.keepalive_enabled = defaults.keepalive_enabled;
                             self.settings.keepalive_interval_secs = defaults.keepalive_interval_secs;
                             self.settings.verify_ssl = defaults.verify_ssl;
+                            self.login_state.verify_ssl = defaults.verify_ssl;
                             self.settings.grab_config = defaults.grab_config;
                             if self.active_client.is_none() {
                                 self.live_client = Arc::new(JluApiClient::new(
@@ -1238,6 +1280,15 @@ impl eframe::App for SmartCourseApp {
                             self.spawn_password_login(username, password, captcha, remember_user, remember_password);
                         }
                         LoginAction::TokenLogin { token, cookie } => self.spawn_token_login(token, cookie),
+                        LoginAction::ToggleVerifySsl(v) => {
+                            self.settings.verify_ssl = v;
+                            self.login_state.verify_ssl = v;
+                            let _ = self.storage.save_settings(&self.settings);
+                            self.live_client = Arc::new(JluApiClient::new(DEFAULT_BASE_URL, v));
+                            self.login_state.status_msg = "已切换 HTTPS 证书校验设置，正在重新获取验证码…".into();
+                            self.login_state.status_is_error = false;
+                            self.spawn_fetch_captcha();
+                        }
                         LoginAction::EnterDemo => self.spawn_enter_demo(),
                     });
             }

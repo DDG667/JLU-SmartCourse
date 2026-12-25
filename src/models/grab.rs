@@ -260,6 +260,10 @@ pub struct GrabSnapshot {
     pub version: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrabConfig {
     pub mode: GrabMode,
@@ -273,6 +277,8 @@ pub struct GrabConfig {
     pub auto_confirm_301: bool,
     pub conflict_aware_pruning: bool,
     pub skip_selected_conflicts: bool,
+    #[serde(default = "default_true")]
+    pub verify_success_via_selected: bool,
     pub scheduled_start_ts: Option<f64>,
     pub server_offset_ms: f64,
     pub prelaunch_ms: u64,
@@ -282,16 +288,17 @@ impl Default for GrabConfig {
     fn default() -> Self {
         Self {
             mode: GrabMode::Rush,
-            max_concurrency: 12,
+            max_concurrency: 8,
             lanes_per_course: 2,
-            rush_interval_min_ms: 40,
-            rush_interval_max_ms: 100,
+            rush_interval_min_ms: 60,
+            rush_interval_max_ms: 140,
             scavenge_interval_min_ms: 200,
             scavenge_interval_max_ms: 500,
             unknown_response_limit: 6,
             auto_confirm_301: true,
             conflict_aware_pruning: true,
             skip_selected_conflicts: true,
+            verify_success_via_selected: true,
             scheduled_start_ts: None,
             server_offset_ms: 0.0,
             prelaunch_ms: 120,

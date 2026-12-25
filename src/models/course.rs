@@ -143,6 +143,49 @@ impl Course {
         course_type_label(&self.teaching_class_type)
     }
 
+    /// Merge volatile server-side fields from a freshly fetched course record
+    /// without discarding richer local metadata (code, credits, category, schedule).
+    pub fn merge_fresh_from(&mut self, fresh: &Course) {
+        if !fresh.secret_val.is_empty() {
+            self.secret_val = fresh.secret_val.clone();
+        }
+        self.is_favorited = fresh.is_favorited;
+        self.is_selected = fresh.is_selected;
+        if fresh.capacity > 0 {
+            self.capacity = fresh.capacity;
+        }
+        if fresh.capacity > 0 || fresh.selected_count > 0 {
+            self.selected_count = fresh.selected_count;
+        }
+        self.has_test |= fresh.has_test;
+        if !fresh.test_clazz_id.is_empty() {
+            self.test_clazz_id = fresh.test_clazz_id.clone();
+        }
+        if !fresh.teaching_class_type.is_empty()
+            && (fresh.teaching_class_type != "ALLKC" || self.teaching_class_type.is_empty())
+        {
+            self.teaching_class_type = fresh.teaching_class_type.clone();
+        }
+        if self.time_slots.is_empty() && !fresh.time_slots.is_empty() {
+            self.time_slots = fresh.time_slots.clone();
+        }
+        if self.schedule_text.is_empty() && !fresh.schedule_text.is_empty() {
+            self.schedule_text = fresh.schedule_text.clone();
+        }
+        if self.course_code.is_empty() && !fresh.course_code.is_empty() {
+            self.course_code = fresh.course_code.clone();
+        }
+        if self.credits <= 0.0 && fresh.credits > 0.0 {
+            self.credits = fresh.credits;
+        }
+        if self.course_category.is_empty() && !fresh.course_category.is_empty() {
+            self.course_category = fresh.course_category.clone();
+        }
+        if self.course_nature.is_empty() && !fresh.course_nature.is_empty() {
+            self.course_nature = fresh.course_nature.clone();
+        }
+    }
+
     pub fn course_group(&self) -> CourseGroup {
         match self.teaching_class_type.as_str() {
             "MYLKC" => return CourseGroup::Meiyu,
@@ -309,6 +352,12 @@ pub struct BatchInfo {
     pub tactic_name: String,
     pub type_code: String,
     pub type_name: String,
+    #[serde(default)]
+    pub batch_type: String,
+    #[serde(default)]
+    pub need_confirm: bool,
+    #[serde(default)]
+    pub is_confirmed: bool,
     pub no_select_reason: String,
     pub can_select: bool,
     pub clazz_type_list: Vec<String>,
@@ -395,6 +444,9 @@ impl BatchInfo {
             tactic_name: val_to_str(data.get("tacticName")),
             type_code: val_to_str(data.get("typeCode")),
             type_name: val_to_str(data.get("typeName")),
+            batch_type: val_to_str(data.get("batchType")),
+            need_confirm: val_to_str(data.get("needConfirm")) == "1",
+            is_confirmed: val_to_str(data.get("isConfirmed")) == "1",
             no_select_reason: val_to_str(data.get("noSelectReason")),
             can_select: val_to_str(data.get("canSelect")) != "0",
             clazz_type_list: clazz_types,

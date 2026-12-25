@@ -26,6 +26,7 @@ pub enum LoginAction {
         token: String,
         cookie: String,
     },
+    ToggleVerifySsl(bool),
     EnterDemo,
 }
 
@@ -37,6 +38,7 @@ pub struct LoginViewState {
     pub remember_user: bool,
     pub remember_password: bool,
     pub show_password: bool,
+    pub verify_ssl: bool,
     pub token: String,
     pub cookie: String,
     pub status_msg: String,
@@ -56,6 +58,7 @@ impl Default for LoginViewState {
             remember_user: true,
             remember_password: false,
             show_password: false,
+            verify_ssl: true,
             token: String::new(),
             cookie: String::new(),
             status_msg: "正在获取验证码…".into(),
@@ -272,6 +275,19 @@ pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginV
                         let color = if st.status_is_error { TN::ERROR } else { TN::ON_SURFACE_VARIANT };
                         ui.label(RichText::new(&st.status_msg).color(color).size(12.2));
                     }
+
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(!st.busy, |ui| {
+                        if m3_switch(
+                            ui,
+                            &mut st.verify_ssl,
+                            "校验 HTTPS 证书（校园代理/证书报错时可关闭）",
+                        )
+                        .changed()
+                        {
+                            action = LoginAction::ToggleVerifySsl(st.verify_ssl);
+                        }
+                    });
                 });
 
                 ui.add_space(12.0);

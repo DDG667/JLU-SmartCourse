@@ -84,21 +84,24 @@ impl Default for SearchViewState {
 }
 
 impl SearchViewState {
-    /// Populate tabs matching all real JLU web categories plus any batch-provided custom categories.
+    /// Populate tabs from batch-advertised categories; fall back to defaults only if empty.
     pub fn set_available_types(&mut self, batch: &BatchInfo) {
-        let mut codes: Vec<String> = vec![
-            "TJKC".into(),
-            "ALLKC".into(),
-            "TSJYHXKC".into(),
-            "TSJYFHXKC".into(),
-            "MYLKC".into(),
-            "SZXZBXK".into(),
-            "XGKC".into(),
-        ];
+        let mut codes: Vec<String> = Vec::new();
         for c in &batch.clazz_type_list {
             if !matches!(c.as_str(), "YXKC" | "SCKC" | "") && !codes.iter().any(|x| x == c) {
                 codes.push(c.clone());
             }
+        }
+        if codes.is_empty() {
+            codes = vec![
+                "TJKC".into(),
+                "ALLKC".into(),
+                "TSJYHXKC".into(),
+                "TSJYFHXKC".into(),
+                "MYLKC".into(),
+                "SZXZBXK".into(),
+                "XGKC".into(),
+            ];
         }
         // Sort following official JLU web ordering while keeping unknown codes at the end
         codes.sort_by_key(|c| {
