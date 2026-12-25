@@ -4,7 +4,7 @@ use eframe::egui::{self, Align, Layout, RichText, Vec2};
 
 use crate::models::Course;
 use crate::ui::components::{
-    m3_card, m3_danger_button, m3_filled_button, m3_outlined_button, m3_status_pill, truncate_chars,
+    m3_card, m3_confirm_dialog, m3_danger_button, m3_filled_button, m3_status_pill, truncate_chars,
 };
 use crate::ui::theme::TN;
 
@@ -129,32 +129,23 @@ pub fn render_selected_view(
         });
 
     if let Some(target) = pending_drop.clone() {
-        let mut keep = true;
-        egui::Window::new("确认退选课程")
-            .open(&mut keep)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!("确定要退选《{}》吗？", target.display_name()))
-                        .color(TN::ON_SURFACE_BRIGHT)
-                        .size(14.0),
-                );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if m3_danger_button(ui, "确认退选").clicked() {
-                            action = SelectedAction::Drop(target.clone());
-                            *pending_drop = None;
-                        }
-                        if m3_outlined_button(ui, "取消").clicked() {
-                            *pending_drop = None;
-                        }
-                    });
-                });
-            });
-        if !keep {
+        let detail = format!(
+            "课程号：{} · {:.1}学分 · {}\n上课时间：{}",
+            target.course_code,
+            target.credits,
+            if target.teacher.is_empty() { "教师待定" } else { &target.teacher },
+            target.schedule_summary()
+        );
+        let msg = format!(
+            "确定要从学校选课系统退选《{}》吗？\n退选后若该教学班已满，可能无法重新选回。",
+            target.display_name()
+        );
+        if let Some(confirmed) =
+            m3_confirm_dialog(ctx, "confirm_drop_course", "确认退选课程", &msg, Some(&detail), "确认退选")
+        {
+            if confirmed {
+                action = SelectedAction::Drop(target);
+            }
             *pending_drop = None;
         }
     }

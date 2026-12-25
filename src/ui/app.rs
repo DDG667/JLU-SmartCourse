@@ -17,13 +17,17 @@ use crate::core::mock_client::MockCourseApiClient;
 use crate::core::storage::{AppSettings, AppStorage};
 use crate::models::{BatchInfo, Course, GrabChannel, GrabItem, GrabMode, StudentInfo};
 use crate::ui::components::{
-    m3_fab, m3_nav_item, m3_outlined_button, m3_snackbar, m3_status_pill, m3_tonal_button, M3Icon,
+    m3_confirm_dialog, m3_fab, m3_nav_item, m3_outlined_button, m3_snackbar, m3_status_pill,
+    m3_tonal_button, M3Icon,
 };
 use crate::ui::theme::{apply_tokyo_night_m3_theme, apply_ui_preferences, install_cjk_fonts, TN};
 use crate::ui::views::batch_view::{render_batch_view, BatchAction};
 use crate::ui::views::grab_view::{render_grab_view, GrabAction, GrabViewState};
 use crate::ui::views::login_view::{render_login_view, LoginAction, LoginViewState};
-use crate::ui::views::queue_view::{render_queue_view, QueueAction, SolverModalState};
+use crate::ui::views::overview_view::{render_overview_view, OverviewAction};
+use crate::ui::views::queue_view::{
+    render_queue_view, PendingQueueConfirm, QueueAction, SolverModalState,
+};
 use crate::ui::views::search_view::{render_search_view, SearchAction, SearchViewState};
 use crate::ui::views::selected_view::{render_selected_view, SelectedAction};
 use crate::ui::views::settings_view::{render_settings_view, SettingsAction, SettingsViewState};
@@ -38,6 +42,7 @@ enum Screen {
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum NavPage {
+    Overview,
     Search,
     Queue,
     Timetable,
@@ -58,6 +63,7 @@ enum AppEvent {
     ClockSynced(Result<f64, String>),
     SearchDone(Result<(Vec<Course>, usize, usize), String>),
     SelectedLoaded(Result<Vec<Course>, String>),
+    StudentInfoLoaded(Result<Option<StudentInfo>, String>),
     FavoritesLoaded {
         auto_seed_demo: bool,
         res: Result<Vec<Course>, String>,
@@ -106,6 +112,8 @@ pub struct SmartCourseApp {
     grab_state: GrabViewState,
     settings_state: SettingsViewState,
     pending_drop: Option<Course>,
+    pending_queue_confirm: Option<PendingQueueConfirm>,
+    confirm_switch_account: bool,
     snackbar: Option<Snackbar>,
 
     last_keepalive: Instant,
@@ -160,7 +168,7 @@ impl SmartCourseApp {
             settings,
             last_applied_zoom,
             screen: Screen::Login,
-            nav: NavPage::Search,
+            nav: NavPage::Overview,
             live_client,
             active_client: None,
             student: StudentInfo::default(),
@@ -178,6 +186,8 @@ impl SmartCourseApp {
             grab_state,
             settings_state,
             pending_drop: None,
+            pending_queue_confirm: None,
+            confirm_switch_account: false,
             snackbar: None,
             last_keepalive: Instant::now(),
         };
@@ -337,6 +347,7 @@ impl SmartCourseApp {
         self.recompute_priorities();
         self.spawn_sync_clock();
         self.spawn_refresh_selected();
+        self.spawn_refresh_student_info();
         let is_demo = self.active_client.as_ref().map(|c| c.is_demo()).unwrap_or(false);
         self.spawn_refresh_favorites(is_demo && self.grab_items.is_empty());
         self.spawn_search(
@@ -374,6 +385,21 @@ impl SmartCourseApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = tx.send(AppEvent::SelectedLoaded(client.get_selected_courses().await));
+        });
+    }
+
+    fn spawn_refresh_student_info(&self) {
+        let Some(client) = self.active_client.clone() else { return };
+        let batch_id = self
+            .current_batch
+            .as_ref()
+            .map(|b| b.batch_id.clone())
+            .unwrap_or_default();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(AppEvent::StudentInfoLoaded(
+                client.fetch_student_info(&batch_id).await,
+            ));
         });
     }
 
@@ -499,7 +525,7 @@ impl SmartCourseApp {
                 AppEvent::BatchReady(Ok(batch)) => {
                     self.current_batch = Some(batch);
                     self.screen = Screen::Main;
-                    self.nav = NavPage::Search;
+                    self.nav = NavPage::Overview;
                     self.load_batch_data();
                 }
                 AppEvent::BatchReady(Err(e)) => {
@@ -527,6 +553,33 @@ impl SmartCourseApp {
                 }
                 AppEvent::SelectedLoaded(Err(e)) => {
                     self.notify(format!("读取已选课程失败：{e}"), TN::ERROR);
+                }
+                AppEvent::StudentInfoLoaded(Ok(Some(info))) => {
+                    let prev = &self.student;
+                    let mut merged = info;
+                    if merged.student_id.is_empty() {
+                        merged.student_id = prev.student_id.clone();
+                    }
+                    if merged.name.is_empty() {
+                        merged.name = prev.name.clone();
+                    }
+                    if merged.college.is_empty() {
+                        merged.college = prev.college.clone();
+                    }
+                    if merged.major.is_empty() {
+                        merged.major = prev.major.clone();
+                    }
+                    if merged.grade.is_empty() {
+                        merged.grade = prev.grade.clone();
+                    }
+                    if merged.campus_name.is_empty() {
+                        merged.campus_name = prev.campus_name.clone();
+                    }
+                    self.student = merged;
+                }
+                AppEvent::StudentInfoLoaded(Ok(None)) => {}
+                AppEvent::StudentInfoLoaded(Err(e)) => {
+                    self.grab_state.push_log(format!("刷新学生学分信息失败：{e}"));
                 }
                 AppEvent::FavoritesLoaded { auto_seed_demo, res } => match res {
                     Ok(favs) => {
@@ -590,6 +643,7 @@ impl SmartCourseApp {
                 AppEvent::DropDone(Ok((ok, msg, name))) => {
                     self.notify(format!("退选《{name}》：{msg}"), if ok { TN::SUCCESS } else { TN::ERROR });
                     self.spawn_refresh_selected();
+                    self.spawn_refresh_student_info();
                     self.spawn_search(
                         self.search_state.active_tab.clone(),
                         self.search_state.page,
@@ -616,6 +670,7 @@ impl SmartCourseApp {
                         self.grab_state.countdown_sec = None;
                         self.grab_handle = None;
                         self.spawn_refresh_selected();
+                        self.spawn_refresh_student_info();
                     }
                 },
             }
@@ -667,6 +722,9 @@ impl SmartCourseApp {
                 let q_badge = format!("{}", self.grab_items.iter().filter(|it| it.enabled).count());
                 let s_badge = format!("{}", self.selected_courses.len());
 
+                if m3_nav_item(ui, M3Icon::Profile, "学分总览", None, self.nav == NavPage::Overview).clicked() {
+                    self.nav = NavPage::Overview;
+                }
                 if m3_nav_item(ui, M3Icon::Search, "课程搜索", None, self.nav == NavPage::Search).clicked() {
                     self.nav = NavPage::Search;
                 }
@@ -752,14 +810,7 @@ impl SmartCourseApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if m3_outlined_button(ui, "切换账号").clicked() {
-                            if let Some(ref h) = self.grab_handle {
-                                h.stop();
-                            }
-                            self.grab_handle = None;
-                            self.grab_state.running = false;
-                            self.active_client = None;
-                            self.screen = Screen::Login;
-                            self.spawn_fetch_captcha();
+                            self.confirm_switch_account = true;
                         }
                         let server_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -799,6 +850,31 @@ impl SmartCourseApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(TN::BG_BASE).inner_margin(Margin::same(16)))
             .show(ctx, |ui| match self.nav {
+                NavPage::Overview => {
+                    match render_overview_view(
+                        ui,
+                        &self.student,
+                        self.current_batch.as_ref(),
+                        &self.selected_courses,
+                        &self.grab_items,
+                        self.grab_state.running,
+                    ) {
+                        OverviewAction::None => {}
+                        OverviewAction::GotoSearch => self.nav = NavPage::Search,
+                        OverviewAction::GotoQueue => self.nav = NavPage::Queue,
+                        OverviewAction::GotoTimetable => self.nav = NavPage::Timetable,
+                        OverviewAction::SwitchBatch => {
+                            if !self.grab_state.running {
+                                self.screen = Screen::BatchSelect;
+                            }
+                        }
+                        OverviewAction::RefreshInfo => {
+                            self.spawn_refresh_selected();
+                            self.spawn_refresh_student_info();
+                            self.notify("正在刷新个人学分与已选课程…", TN::TERTIARY);
+                        }
+                    }
+                }
                 NavPage::Search => {
                     match render_search_view(ui, &mut self.search_state, &self.selected_courses, &self.grab_items) {
                         SearchAction::None => {}
@@ -828,6 +904,7 @@ impl SmartCourseApp {
                         &self.selected_courses,
                         self.server_favorites.len(),
                         &mut self.solver_state,
+                        &mut self.pending_queue_confirm,
                     ) {
                         QueueAction::None => {}
                         QueueAction::SyncFavorites => {
@@ -946,6 +1023,7 @@ impl SmartCourseApp {
                 NavPage::Settings => {
                     match render_settings_view(
                         ui,
+                        ctx,
                         &mut self.settings_state,
                         &mut self.settings,
                         &mut self.grab_state.config,
@@ -1026,6 +1104,34 @@ impl SmartCourseApp {
                     }
                 }
             });
+
+        if self.confirm_switch_account {
+            let msg = if self.grab_state.running {
+                "当前有并发抢课任务正在运行！\n切换账号将立即停止所有任务并返回登录页，确定继续吗？"
+            } else {
+                "确定要退出当前账号并返回登录页吗？\n（本地抢课清单与设置已自动保存）"
+            };
+            if let Some(confirmed) = m3_confirm_dialog(
+                ctx,
+                "confirm_switch_account",
+                "确认切换账号",
+                msg,
+                None,
+                "确认切换",
+            ) {
+                if confirmed {
+                    if let Some(ref h) = self.grab_handle {
+                        h.stop();
+                    }
+                    self.grab_handle = None;
+                    self.grab_state.running = false;
+                    self.active_client = None;
+                    self.screen = Screen::Login;
+                    self.spawn_fetch_captcha();
+                }
+                self.confirm_switch_account = false;
+            }
+        }
     }
 }
 

@@ -181,6 +181,9 @@ pub trait CourseApiClient: Send + Sync {
     async fn select_course_once(&self, course: &Course, channel: GrabChannel, confirm: bool) -> AttemptResult;
     async fn drop_course(&self, course: &Course) -> Result<(bool, String), String>;
     async fn refresh_course_secrets(&self, courses: &[Course]) -> Result<HashMap<String, Course>, String>;
+    async fn fetch_student_info(&self, _batch_id: &str) -> Result<Option<StudentInfo>, String> {
+        Ok(None)
+    }
     async fn check_alive(&self) -> bool;
 }
 
@@ -912,6 +915,32 @@ impl CourseApiClient for JluApiClient {
             }
         }
         Ok(out)
+    }
+
+    async fn fetch_student_info(&self, batch_id: &str) -> Result<Option<StudentInfo>, String> {
+        let headers = self.build_headers(None, false).await;
+        let url = format!("{}/xsxk/elective/user", self.base_url);
+        let form: Vec<(&str, &str)> = if batch_id.is_empty() {
+            vec![]
+        } else {
+            vec![("batchId", batch_id)]
+        };
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| format!("获取学生学分信息失败: {e}"))?;
+        let text = resp.text().await.unwrap_or_default();
+        let v = Self::parse_json(&text, "获取学生学分信息")?;
+        if Self::code_of(&v) != 200 {
+            let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("获取失败");
+            return Err(msg.to_string());
+        }
+        let student_val = v.get("data").and_then(|d| d.get("student"));
+        Ok(student_val.map(StudentInfo::from_jlu_json))
     }
 
     async fn check_alive(&self) -> bool {

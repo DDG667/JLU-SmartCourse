@@ -7,19 +7,27 @@ use eframe::egui::{self, Align, Layout, RichText};
 use crate::core::storage::AppSettings;
 use crate::models::{GrabChannel, GrabConfig};
 use crate::ui::components::{
-    m3_card, m3_danger_button, m3_filter_chip, m3_outlined_button, m3_segmented_2,
-    m3_status_pill, m3_switch, m3_tonal_button,
+    m3_card, m3_confirm_dialog, m3_danger_button, m3_filter_chip, m3_outlined_button,
+    m3_segmented_2, m3_status_pill, m3_switch, m3_tonal_button,
 };
 use crate::ui::theme::TN;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PendingSettingsConfirm {
+    ClearSavedPassword,
+    ResetDefaults,
+}
+
 pub struct SettingsViewState {
     pub draft_scale: f32,
+    pub pending_confirm: Option<PendingSettingsConfirm>,
 }
 
 impl SettingsViewState {
     pub fn new(scale: f32) -> Self {
         Self {
             draft_scale: scale.clamp(0.75, 1.60),
+            pending_confirm: None,
         }
     }
 }
@@ -35,6 +43,7 @@ pub enum SettingsAction {
 
 pub fn render_settings_view(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     st: &mut SettingsViewState,
     settings: &mut AppSettings,
     grab_cfg: &mut GrabConfig,
@@ -378,10 +387,10 @@ pub fn render_settings_view(
                             action = SettingsAction::OpenDataDir;
                         }
                         if m3_danger_button(ui, "清除已保存密码").clicked() {
-                            action = SettingsAction::ClearSavedPassword;
+                            st.pending_confirm = Some(PendingSettingsConfirm::ClearSavedPassword);
                         }
                         if m3_outlined_button(ui, "恢复默认设置").clicked() {
-                            action = SettingsAction::ResetDefaults;
+                            st.pending_confirm = Some(PendingSettingsConfirm::ResetDefaults);
                         }
                     });
                 });
@@ -389,6 +398,36 @@ pub fn render_settings_view(
                 ui.add_space(12.0);
             });
         });
+
+    if let Some(pending) = st.pending_confirm {
+        let res = match pending {
+            PendingSettingsConfirm::ClearSavedPassword => m3_confirm_dialog(
+                ctx,
+                "confirm_clear_pwd",
+                "确认清除已保存密码",
+                "确定要清除本地加密保存的选课系统密码吗？\n下次登录需要重新输入密码。",
+                None,
+                "确认清除",
+            ),
+            PendingSettingsConfirm::ResetDefaults => m3_confirm_dialog(
+                ctx,
+                "confirm_reset_settings",
+                "确认恢复默认设置",
+                "确定要将缩放、滚动速度、界面密度及默认抢课策略恢复为默认值吗？\n（已保存的账号凭据与本地抢课清单会保留）",
+                None,
+                "确认恢复",
+            ),
+        };
+        if let Some(confirmed) = res {
+            if confirmed {
+                action = match pending {
+                    PendingSettingsConfirm::ClearSavedPassword => SettingsAction::ClearSavedPassword,
+                    PendingSettingsConfirm::ResetDefaults => SettingsAction::ResetDefaults,
+                };
+            }
+            st.pending_confirm = None;
+        }
+    }
 
     action
 }

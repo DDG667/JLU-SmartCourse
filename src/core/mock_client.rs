@@ -261,9 +261,13 @@ impl MockCourseApiClient {
                 name: "演示同学".into(),
                 college: "计算机科学与技术学院".into(),
                 major: "计算机科学与技术".into(),
+                grade: "2026".into(),
                 campus_code: "01".into(),
                 campus_name: "中心校区".into(),
-                total_credits: 12.5,
+                total_credits: 58.0,
+                selected_credits: 12.5,
+                required_selected_credits: 11.0,
+                required_credits_raw: "2026-2027-2:52.5".into(),
             },
             batches,
             latency_scale: latency_scale.max(0.05),
@@ -504,6 +508,19 @@ impl CourseApiClient for MockCourseApiClient {
             }
         }
         Ok(out)
+    }
+
+    async fn fetch_student_info(&self, _batch_id: &str) -> Result<Option<StudentInfo>, String> {
+        let st = self.state.lock().await;
+        let mut info = self.student.clone();
+        info.selected_credits = st.catalog.iter().filter(|c| c.is_selected).map(|c| c.credits).sum();
+        info.required_selected_credits = st
+            .catalog
+            .iter()
+            .filter(|c| c.is_selected && c.course_group() == crate::models::CourseGroup::Required)
+            .map(|c| c.credits)
+            .sum();
+        Ok(Some(info))
     }
 
     async fn check_alive(&self) -> bool {

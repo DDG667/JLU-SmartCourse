@@ -551,9 +551,17 @@ pub struct StudentInfo {
     pub name: String,
     pub college: String,
     pub major: String,
+    #[serde(default)]
+    pub grade: String,
     pub campus_code: String,
     pub campus_name: String,
     pub total_credits: f32,
+    #[serde(default)]
+    pub selected_credits: f32,
+    #[serde(default)]
+    pub required_selected_credits: f32,
+    #[serde(default)]
+    pub required_credits_raw: String,
 }
 
 impl StudentInfo {
@@ -574,15 +582,71 @@ impl StudentInfo {
                 s
             }
         };
+        let grade = {
+            let s = val_to_str(data.get("NJ"));
+            if s.is_empty() {
+                val_to_str(data.get("grade"))
+            } else {
+                s
+            }
+        };
+        let selected_credits = if let Some(v) = data.get("YXXF") {
+            val_to_f32(Some(v), 0.0)
+        } else {
+            val_to_f32(data.get("selectedCredits"), 0.0)
+        };
+        let required_selected_credits = if let Some(v) = data.get("ZXYXXF") {
+            val_to_f32(Some(v), 0.0)
+        } else {
+            val_to_f32(data.get("requiredSelectedCredits"), 0.0)
+        };
+        let required_credits_raw = {
+            let s = val_to_str(data.get("ZXZXF"));
+            if s.is_empty() {
+                val_to_str(data.get("requiredCredits"))
+            } else {
+                s
+            }
+        };
         Self {
             student_id: val_to_str(data.get("XH")),
             name: val_to_str(data.get("XM")),
             college: val_to_str(data.get("YXMC")),
             major: val_to_str(data.get("ZYMC")),
+            grade,
             campus_code,
             campus_name,
             total_credits: val_to_f32(data.get("ZXF"), 0.0),
+            selected_credits,
+            required_selected_credits,
+            required_credits_raw,
         }
+    }
+
+    /// Resolve target required credits for `school_term` from JLU's `ZXZXF` field
+    /// (format: `"2026-2027-2:52.5"` or comma-separated multi-term pairs, or a plain number).
+    pub fn required_target_credits(&self, school_term: &str) -> f32 {
+        let raw = self.required_credits_raw.trim();
+        if raw.is_empty() {
+            return 0.0;
+        }
+        if !raw.contains(':') {
+            return raw.parse::<f32>().unwrap_or(0.0);
+        }
+        let target_term = school_term.trim();
+        let mut fallback = 0.0_f32;
+        for part in raw.split(',') {
+            let Some((term, val_str)) = part.split_once(':') else {
+                continue;
+            };
+            if let Ok(val) = val_str.trim().parse::<f32>() {
+                fallback = val;
+                if !target_term.is_empty() && term.trim() == target_term {
+                    return val;
+                }
+            }
+        }
+        fallback
     }
 }
 
@@ -1046,5 +1110,34 @@ mod tests {
         assert_eq!(counts[&CourseGroup::NonTongshi].queue_paused, 1);
         assert_eq!(counts[&CourseGroup::Meiyu].queue_enabled, 1);
         assert_eq!(counts[&CourseGroup::Sizheng].queue_enabled, 1);
+    }
+
+    #[test]
+    fn test_student_info_jlu_credit_parsing() {
+        let v = serde_json::json!({
+            "XH": "19260416",
+            "XM": "陈佳豪",
+            "YXMC": "电子科学与工程学院",
+            "ZYMC": "电子信息类",
+            "NJ": "2026",
+            "ZXF": "58",
+            "YXXF": "10.0",
+            "ZXZXF": "2026-2027-1:48.0,2026-2027-2:52.5",
+            "ZXYXXF": 10.0
+        });
+        let info = StudentInfo::from_jlu_json(&v);
+        assert_eq!(info.grade, "2026");
+        assert!((info.total_credits - 58.0).abs() < 1e-5);
+        assert!((info.selected_credits - 10.0).abs() < 1e-5);
+        assert!((info.required_selected_credits - 10.0).abs() < 1e-5);
+        assert!((info.required_target_credits("2026-2027-2") - 52.5).abs() < 1e-5);
+        assert!((info.required_target_credits("2026-2027-1") - 48.0).abs() < 1e-5);
+        assert!((info.required_target_credits("unknown") - 52.5).abs() < 1e-5);
+
+        let plain = StudentInfo {
+            required_credits_raw: "45.5".into(),
+            ..Default::default()
+        };
+        assert!((plain.required_target_credits("2026-2027-2") - 45.5).abs() < 1e-5);
     }
 }

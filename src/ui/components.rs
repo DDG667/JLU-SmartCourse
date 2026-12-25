@@ -17,6 +17,7 @@ pub enum M3Icon {
     Check,
     Stop,
     Settings,
+    Profile,
 }
 
 pub fn draw_m3_icon(painter: &Painter, center: Pos2, size: f32, icon: M3Icon, color: Color32) {
@@ -110,6 +111,22 @@ pub fn draw_m3_icon(painter: &Painter, center: Pos2, size: f32, icon: M3Icon, co
                     tooth_stroke,
                 );
             }
+        }
+        M3Icon::Profile => {
+            let head_c = Pos2::new(center.x, center.y - s * 0.30);
+            painter.circle_stroke(head_c, s * 0.34, stroke);
+            let mut pts = Vec::with_capacity(13);
+            let rx = s * 0.72;
+            let ry = s * 0.56;
+            let base_y = center.y + s * 0.85;
+            for i in 0..=12 {
+                let angle = std::f32::consts::PI * (1.0 - i as f32 / 12.0);
+                pts.push(Pos2::new(
+                    center.x + rx * angle.cos(),
+                    base_y - ry * angle.sin(),
+                ));
+            }
+            painter.add(egui::Shape::line(pts, stroke));
         }
     }
 }
@@ -680,6 +697,101 @@ pub fn format_capacity_pill(course: &crate::models::Course) -> (String, Color32,
     } else {
         (format!("已选 {}/{}", course.selected_count, course.capacity), TN::SURFACE_HIGH, TN::TERTIARY)
     }
+}
+
+/// Unified Material 3 modal confirmation dialog with translucent scrim and Escape-to-cancel.
+/// Returns `Some(true)` on confirm, `Some(false)` on cancel/Escape, or `None` while still open.
+pub fn m3_confirm_dialog(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    message: &str,
+    detail: Option<&str>,
+    confirm_label: &str,
+) -> Option<bool> {
+    let mut result = None;
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new((id, "scrim")))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(0),
+                Color32::from_rgba_unmultiplied(10, 11, 18, 150),
+            );
+        });
+
+    egui::Window::new(title)
+        .id(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .min_width(420.0)
+        .max_width(420.0)
+        .frame(
+            Frame::new()
+                .fill(TN::SURFACE)
+                .stroke(Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(18)),
+        )
+        .show(ctx, |ui| {
+            ui.set_min_width(384.0);
+            ui.set_max_width(384.0);
+            ui.horizontal(|ui| {
+                m3_status_pill(ui, "二次确认", TN::ERROR_CONTAINER, TN::ERROR);
+                ui.label(
+                    RichText::new(title)
+                        .color(TN::ON_SURFACE_BRIGHT)
+                        .size(15.5)
+                        .strong(),
+                );
+            });
+            ui.add_space(10.0);
+            ui.add(
+                egui::Label::new(RichText::new(message).color(TN::ON_SURFACE).size(13.5)).wrap(),
+            );
+            if let Some(d) = detail {
+                if !d.trim().is_empty() {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(TN::SURFACE_LOW)
+                        .stroke(Stroke::new(1.0_f32, TN::SURFACE_HIGHEST))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(360.0);
+                            ui.set_max_width(360.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(d).color(TN::ON_SURFACE_VARIANT).size(12.0),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if m3_danger_button(ui, confirm_label).clicked() {
+                        result = Some(true);
+                    }
+                    if m3_outlined_button(ui, "取消").clicked() {
+                        result = Some(false);
+                    }
+                });
+            });
+        });
+
+    if result.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        result = Some(false);
+    }
+    result
 }
 
 /// Truncate long text cleanly by Unicode character count.

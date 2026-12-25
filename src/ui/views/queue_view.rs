@@ -5,10 +5,17 @@ use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke, Vec2};
 use crate::core::conflict_engine::{build_queue_conflict_report, solve_conflict_free_plans};
 use crate::models::{Course, GrabChannel, GrabItem, SchedulePlan};
 use crate::ui::components::{
-    format_capacity_pill, m3_card, m3_danger_button, m3_filled_button, m3_outlined_button,
-    m3_segmented_2, m3_status_pill, m3_switch, m3_tinted_card, m3_tonal_button, truncate_chars,
+    format_capacity_pill, m3_card, m3_confirm_dialog, m3_danger_button, m3_filled_button,
+    m3_outlined_button, m3_segmented_2, m3_status_pill, m3_switch, m3_tinted_card, m3_tonal_button,
+    truncate_chars,
 };
 use crate::ui::theme::TN;
+
+#[derive(Clone)]
+pub enum PendingQueueConfirm {
+    Remove(Course),
+    ClearAll(usize),
+}
 
 pub enum QueueAction {
     None,
@@ -45,6 +52,7 @@ pub fn render_queue_view(
     selected_courses: &[Course],
     fav_count: usize,
     solver: &mut SolverModalState,
+    pending_confirm: &mut Option<PendingQueueConfirm>,
 ) -> QueueAction {
     let mut action = QueueAction::None;
     let panel_w = ui.available_width();
@@ -93,9 +101,11 @@ pub fn render_queue_view(
             if m3_outlined_button(ui, "周课表冲突分析").clicked() {
                 action = QueueAction::GotoTimetable;
             }
-            if m3_danger_button(ui, "清空").clicked() {
-                action = QueueAction::ClearAll;
-            }
+            ui.add_enabled_ui(!items.is_empty(), |ui| {
+                if m3_danger_button(ui, "清空").clicked() {
+                    *pending_confirm = Some(PendingQueueConfirm::ClearAll(items.len()));
+                }
+            });
         });
     });
     ui.add_space(8.0);
@@ -226,7 +236,7 @@ pub fn render_queue_view(
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     if m3_danger_button(ui, "移除").clicked() {
-                                        action = QueueAction::Remove(cid.clone());
+                                        *pending_confirm = Some(PendingQueueConfirm::Remove(it.course.clone()));
                                     }
                                     ui.add_enabled_ui(idx + 1 < len, |ui| {
                                         if m3_outlined_button(ui, "↓").clicked() {
@@ -409,6 +419,40 @@ pub fn render_queue_view(
             });
         if !keep_open {
             solver.open = false;
+        }
+    }
+
+    if let Some(pending) = pending_confirm.clone() {
+        let res = match &pending {
+            PendingQueueConfirm::Remove(c) => {
+                let detail = format!(
+                    "课程号：{} · {:.1}学分 · {}\n上课时间：{}",
+                    c.course_code,
+                    c.credits,
+                    if c.teacher.is_empty() { "教师待定" } else { &c.teacher },
+                    c.schedule_summary()
+                );
+                let msg = format!(
+                    "确定将《{}》从本地抢课清单中移除吗？\n（官网收藏夹与已选课程不受影响）",
+                    c.display_name()
+                );
+                m3_confirm_dialog(ctx, "confirm_queue_remove", "确认移除课程", &msg, Some(&detail), "确认移除")
+            }
+            PendingQueueConfirm::ClearAll(n) => {
+                let msg = format!(
+                    "确定要清空本地抢课清单中的全部 {n} 门课程吗？\n此操作不可撤销（官网收藏夹与已选课程不受影响）。"
+                );
+                m3_confirm_dialog(ctx, "confirm_queue_clear", "确认清空抢课清单", &msg, None, "确认清空")
+            }
+        };
+        if let Some(confirmed) = res {
+            if confirmed {
+                action = match pending {
+                    PendingQueueConfirm::Remove(c) => QueueAction::Remove(c.course_id),
+                    PendingQueueConfirm::ClearAll(_) => QueueAction::ClearAll,
+                };
+            }
+            *pending_confirm = None;
         }
     }
 
