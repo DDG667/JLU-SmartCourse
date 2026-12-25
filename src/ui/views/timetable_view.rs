@@ -15,18 +15,7 @@ use crate::models::{
 use crate::ui::components::{
     m3_card, m3_filter_chip, m3_outlined_button, m3_status_pill, m3_tinted_card, m3_tonal_button,
 };
-use crate::ui::theme::TN;
-
-fn group_badge_colors(g: CourseGroup) -> (Color32, Color32) {
-    match g {
-        CourseGroup::Required => (TN::PRIMARY_CONTAINER, TN::PRIMARY),
-        CourseGroup::Tongshi => (TN::TERTIARY_CONTAINER, TN::TERTIARY),
-        CourseGroup::NonTongshi => (TN::SURFACE_HIGHEST, TN::ON_SURFACE),
-        CourseGroup::Meiyu => (TN::SECONDARY_CONTAINER, TN::SECONDARY),
-        CourseGroup::Sizheng => (TN::WARNING_CONTAINER, TN::WARNING),
-        CourseGroup::Other => (TN::SURFACE_HIGH, TN::ON_SURFACE_MUTED),
-    }
-}
+use crate::ui::theme::{course_group_colors, TN};
 
 // Conflict color scheme (derived from JLU_schedule dark pastel tones):
 //   0 conflicting courses -> Green
@@ -42,7 +31,7 @@ const RED_FG: Color32 = Color32::from_rgb(0xFF, 0xD7, 0xE0);
 pub enum TimetableAction {
     None,
     ToggleQueueItem(String, bool),
-    AddPreviewToQueue(Course),
+    AddPreviewToQueue(Box<Course>),
 }
 
 pub struct TimetableViewState {
@@ -549,7 +538,7 @@ pub fn render_timetable_view(
                                     _ => ("搜索预览", TN::SECONDARY_CONTAINER, TN::SECONDARY),
                                 };
                                 let grp = e.course.course_group();
-                                let (g_bg, g_fg) = group_badge_colors(grp);
+                                let (g_bg, g_fg) = course_group_colors(grp);
                                 let cnt = get_counts(grp);
                                 let combined_wk = format_week_mask(e.combined_week_mask);
                                 let loc = e
@@ -615,7 +604,7 @@ pub fn render_timetable_view(
                                                 && !queue_items.iter().any(|q| q.course.course_id == e.course.course_id)
                                                 && m3_tonal_button(ui, "加入本地清单").clicked()
                                             {
-                                                action = TimetableAction::AddPreviewToQueue(e.course.clone());
+                                                action = TimetableAction::AddPreviewToQueue(Box::new(e.course.clone()));
                                             }
                                         });
                                     });
@@ -674,7 +663,7 @@ pub fn render_timetable_view(
                         if g == CourseGroup::Other && c.total_active() == 0 && c.queue_paused == 0 {
                             continue;
                         }
-                        let (g_bg, g_fg) = group_badge_colors(g);
+                        let (g_bg, g_fg) = course_group_colors(g);
                         m3_status_pill(
                             ui,
                             &format!("{} {}/{}", g.label(), c.selected, c.queue_enabled),

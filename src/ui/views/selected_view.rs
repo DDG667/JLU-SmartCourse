@@ -11,7 +11,7 @@ use crate::ui::theme::TN;
 pub enum SelectedAction {
     None,
     Refresh,
-    Drop(Course),
+    Drop(Box<Course>),
 }
 
 pub fn render_selected_view(
@@ -144,7 +144,7 @@ pub fn render_selected_view(
             m3_confirm_dialog(ctx, "confirm_drop_course", "确认退选课程", &msg, Some(&detail), "确认退选")
         {
             if confirmed {
-                action = SelectedAction::Drop(target);
+                action = SelectedAction::Drop(Box::new(target));
             }
             *pending_drop = None;
         }

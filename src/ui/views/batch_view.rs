@@ -8,7 +8,7 @@ use crate::ui::theme::TN;
 
 pub enum BatchAction {
     None,
-    Select(BatchInfo),
+    Select(Box<BatchInfo>),
     BackToLogin,
 }
 
@@ -88,7 +88,7 @@ pub fn render_batch_view(ui: &mut egui::Ui, batches: &[BatchInfo], student_label
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if m3_filled_button(ui, "进入轮次").clicked() {
-                                        action = BatchAction::Select(batch.clone());
+                                        action = BatchAction::Select(Box::new(batch.clone()));
                                     }
                                 });
                             });

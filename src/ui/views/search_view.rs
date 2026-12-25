@@ -245,12 +245,7 @@ pub fn render_search_view(
     let visible: Vec<(Course, crate::models::CourseConflictSummary)> = st
         .results
         .iter()
-        .filter(|c| {
-            if st.day_filter > 0 && !c.time_slots.iter().any(|s| s.day_of_week == st.day_filter) {
-                return false;
-            }
-            true
-        })
+        .filter(|c| st.day_filter == 0 || c.time_slots.iter().any(|s| s.day_of_week == st.day_filter))
         .filter_map(|c| {
             let sum = analyze_course_conflicts(c, selected_courses, &queued_courses);
             if st.hide_sel_conflict && !sum.selected_conflicts.is_empty() {

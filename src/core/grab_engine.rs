@@ -13,6 +13,109 @@ use crate::core::conflict_engine::detect_pair_conflict;
 use crate::core::response_classifier::{classify_attempt, ResponseDecision};
 use crate::models::{Course, GrabConfig, GrabItem, GrabMode, GrabSnapshot, GrabState};
 
+type CancelMap = HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>;
+
+#[derive(Clone)]
+struct FinalizeCtx {
+    done_set: Arc<Mutex<HashSet<String>>>,
+    final_snaps: Arc<Mutex<HashMap<String, GrabSnapshot>>>,
+    all_items: Arc<Vec<GrabItem>>,
+    cancel_flags: Arc<CancelMap>,
+    attempts_map: Arc<HashMap<String, Arc<AtomicU32>>>,
+    emit: Arc<dyn Fn(GrabEvent) + Send + Sync>,
+    version: Arc<AtomicU64>,
+    prune_enabled: bool,
+}
+
+impl FinalizeCtx {
+    fn emit_snap(
+        &self,
+        item: &GrabItem,
+        state: GrabState,
+        attempts: u32,
+        start: Instant,
+        msg: String,
+    ) -> GrabSnapshot {
+        let v = self.version.fetch_add(1, Ordering::Relaxed) + 1;
+        let snap = GrabSnapshot {
+            course_id: item.course.course_id.clone(),
+            course_name: item.course.display_name(),
+            priority: item.priority,
+            channel: item.channel,
+            state,
+            attempts,
+            elapsed_sec: start.elapsed().as_secs_f64(),
+            message: msg,
+            version: v,
+        };
+        (self.emit)(GrabEvent::Snapshot(snap.clone()));
+        snap
+    }
+
+    async fn finalize(&self, item: &GrabItem, state: GrabState, course_start: Instant, msg: String) {
+        let cid = &item.course.course_id;
+        let mut done = self.done_set.lock().await;
+        if !done.insert(cid.clone()) {
+            return;
+        }
+        if let Some((cf, cn)) = self.cancel_flags.get(cid) {
+            cf.store(true, Ordering::SeqCst);
+            cn.notify_waiters();
+        }
+        let attempts = self
+            .attempts_map
+            .get(cid)
+            .map(|a| a.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let s = self.emit_snap(item, state, attempts, course_start, msg.clone());
+        self.final_snaps.lock().await.insert(cid.clone(), s);
+
+        if state == GrabState::Succeeded {
+            (self.emit)(GrabEvent::Log(format!(
+                "✔ 抢课成功：《{}》（{msg}）",
+                item.course.display_name()
+            )));
+            if self.prune_enabled {
+                for other in self.all_items.iter() {
+                    let ocid = &other.course.course_id;
+                    if ocid == cid || done.contains(ocid) || !other.skip_on_conflict {
+                        continue;
+                    }
+                    if let Some(d) = detect_pair_conflict(&other.course, &item.course) {
+                        done.insert(ocid.clone());
+                        if let Some((of, on)) = self.cancel_flags.get(ocid) {
+                            of.store(true, Ordering::SeqCst);
+                            on.notify_waiters();
+                        }
+                        let oa = self
+                            .attempts_map
+                            .get(ocid)
+                            .map(|a| a.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        let reason = format!(
+                            "动态剪枝：已抢到《{}》({})",
+                            item.course.display_name(),
+                            d.summary()
+                        );
+                        let os = self.emit_snap(
+                            other,
+                            GrabState::SkippedConflict,
+                            oa,
+                            course_start,
+                            reason.clone(),
+                        );
+                        self.final_snaps.lock().await.insert(ocid.clone(), os);
+                        (self.emit)(GrabEvent::Log(format!(
+                            "⇄ 自动跳过冲突备选《{}》：{reason}",
+                            other.course.display_name()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum GrabEvent {
     Snapshot(GrabSnapshot),
@@ -51,12 +154,39 @@ fn now_epoch_sec() -> f64 {
 }
 
 async fn sleep_or_cancel(dur: Duration, flag: &AtomicBool, notify: &Notify) -> bool {
-    if flag.load(Ordering::Relaxed) {
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if flag.load(Ordering::Acquire) {
         return true;
     }
     tokio::select! {
-        _ = tokio::time::sleep(dur) => flag.load(Ordering::Relaxed),
-        _ = notify.notified() => true,
+        _ = tokio::time::sleep(dur) => flag.load(Ordering::Acquire),
+        _ = &mut notified => true,
+    }
+}
+
+async fn sleep_or_cancel_pair(
+    dur: Duration,
+    stop_flag: &AtomicBool,
+    stop_notify: &Notify,
+    course_flag: &AtomicBool,
+    course_notify: &Notify,
+) -> bool {
+    let n_stop = stop_notify.notified();
+    let n_course = course_notify.notified();
+    tokio::pin!(n_stop, n_course);
+    n_stop.as_mut().enable();
+    n_course.as_mut().enable();
+    if stop_flag.load(Ordering::Acquire) || course_flag.load(Ordering::Acquire) {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => {
+            stop_flag.load(Ordering::Acquire) || course_flag.load(Ordering::Acquire)
+        }
+        _ = &mut n_stop => true,
+        _ = &mut n_course => true,
     }
 }
 
@@ -173,13 +303,17 @@ async fn run_inner(
             }
             let server_now = now_epoch_sec() + offset_sec;
             let remaining = wake_target - server_now;
+            if !remaining.is_finite() {
+                emit(GrabEvent::Log("检测到无效倒计时时间戳，跳过等待立即开始。".into()));
+                break;
+            }
             let display_rem = (target_ts - server_now).max(0.0);
             emit(GrabEvent::Countdown(display_rem));
             if remaining <= 0.0 {
                 emit(GrabEvent::Log("倒计时结束，并发抢课引擎立即开火！".into()));
                 break;
             }
-            let wait_s = remaining.min(if remaining < 2.0 { 0.05 } else { 0.25 });
+            let wait_s = remaining.clamp(0.005, if remaining < 2.0 { 0.05 } else { 0.25 });
             if sleep_or_cancel(Duration::from_secs_f64(wait_s), &stop_flag, &stop_notify).await {
                 let mut out = Vec::new();
                 for it in &active_items {
@@ -231,7 +365,7 @@ async fn run_inner(
     let session_expired = Arc::new(AtomicBool::new(false));
     let all_items = Arc::new(to_launch);
 
-    let cancel_flags: Arc<HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>> = Arc::new(
+    let cancel_flags: Arc<CancelMap> = Arc::new(
         all_items
             .iter()
             .map(|it| {
@@ -249,6 +383,17 @@ async fn run_inner(
             .collect(),
     );
 
+    let fin_ctx = FinalizeCtx {
+        done_set: done_set.clone(),
+        final_snaps: final_snaps.clone(),
+        all_items: all_items.clone(),
+        cancel_flags: cancel_flags.clone(),
+        attempts_map: attempts_map.clone(),
+        emit: emit.clone(),
+        version: version.clone(),
+        prune_enabled: config.conflict_aware_pruning,
+    };
+
     emit(GrabEvent::Log(format!(
         "启动并发抢课：{} 门课程，全局并发 {concurrency}，每课通道 {lanes}，模式 {}",
         all_items.len(),
@@ -263,91 +408,18 @@ async fn run_inner(
         let stop_notify = stop_notify.clone();
         let live_mode = live_mode.clone();
         let emit = emit.clone();
-        let version = version.clone();
         let semaphore = semaphore.clone();
         let done_set = done_set.clone();
-        let final_snaps = final_snaps.clone();
         let cancel_flags = cancel_flags.clone();
         let attempts_map = attempts_map.clone();
-        let all_items = all_items.clone();
         let session_expired = session_expired.clone();
+        let fin_ctx = fin_ctx.clone();
 
         course_handles.push(tokio::spawn(async move {
             let cid = item.course.course_id.clone();
             let (course_flag, course_notify) = cancel_flags.get(&cid).unwrap().clone();
             let attempt_counter = attempts_map.get(&cid).unwrap().clone();
             let course_start = Instant::now();
-
-            let emit_local = {
-                let emit = emit.clone();
-                let version = version.clone();
-                move |it: &GrabItem, state: GrabState, attempts: u32, start: Instant, msg: String| -> GrabSnapshot {
-                    let v = version.fetch_add(1, Ordering::Relaxed) + 1;
-                    let snap = GrabSnapshot {
-                        course_id: it.course.course_id.clone(),
-                        course_name: it.course.display_name(),
-                        priority: it.priority,
-                        channel: it.channel,
-                        state,
-                        attempts,
-                        elapsed_sec: start.elapsed().as_secs_f64(),
-                        message: msg,
-                        version: v,
-                    };
-                    emit(GrabEvent::Snapshot(snap.clone()));
-                    snap
-                }
-            };
-
-            let finalize = |state: GrabState, msg: String| {
-                let done_set = done_set.clone();
-                let final_snaps = final_snaps.clone();
-                let course_flag = course_flag.clone();
-                let course_notify = course_notify.clone();
-                let attempt_counter = attempt_counter.clone();
-                let item = item.clone();
-                let all_items = all_items.clone();
-                let cancel_flags = cancel_flags.clone();
-                let attempts_map = attempts_map.clone();
-                let emit = emit.clone();
-                let emit_local = emit_local.clone();
-                let cid = cid.clone();
-                let prune_enabled = config.conflict_aware_pruning;
-                async move {
-                    let mut done = done_set.lock().await;
-                    if !done.insert(cid.clone()) {
-                        return;
-                    }
-                    course_flag.store(true, Ordering::SeqCst);
-                    course_notify.notify_waiters();
-                    let s = emit_local(&item, state, attempt_counter.load(Ordering::Relaxed), course_start, msg.clone());
-                    final_snaps.lock().await.insert(cid.clone(), s);
-
-                    if state == GrabState::Succeeded {
-                        emit(GrabEvent::Log(format!("✔ 抢课成功：《{}》（{msg}）", item.course.display_name())));
-                        if prune_enabled {
-                            for other in all_items.iter() {
-                                let ocid = &other.course.course_id;
-                                if ocid == &cid || done.contains(ocid) || !other.skip_on_conflict {
-                                    continue;
-                                }
-                                if let Some(d) = detect_pair_conflict(&other.course, &item.course) {
-                                    done.insert(ocid.clone());
-                                    if let Some((of, on)) = cancel_flags.get(ocid) {
-                                        of.store(true, Ordering::SeqCst);
-                                        on.notify_waiters();
-                                    }
-                                    let oa = attempts_map.get(ocid).map(|a| a.load(Ordering::Relaxed)).unwrap_or(0);
-                                    let reason = format!("动态剪枝：已抢到《{}》({})", item.course.display_name(), d.summary());
-                                    let os = emit_local(other, GrabState::SkippedConflict, oa, course_start, reason.clone());
-                                    final_snaps.lock().await.insert(ocid.clone(), os);
-                                    emit(GrabEvent::Log(format!("⇄ 自动跳过冲突备选《{}》：{reason}", other.course.display_name())));
-                                }
-                            }
-                        }
-                    }
-                }
-            };
 
             let confirm_pending = Arc::new(AtomicBool::new(false));
             let unknown_state = Arc::new(Mutex::new((String::new(), 0u32)));
@@ -366,29 +438,27 @@ async fn run_inner(
                 let confirm_pending = confirm_pending.clone();
                 let unknown_state = unknown_state.clone();
                 let emit = emit.clone();
-                let emit_local = emit_local.clone();
-                let done_set = done_set.clone();
-                let final_snaps = final_snaps.clone();
-                let all_items = all_items.clone();
-                let cancel_flags = cancel_flags.clone();
-                let attempts_map = attempts_map.clone();
+                let fin_ctx = fin_ctx.clone();
                 let session_expired = session_expired.clone();
                 let item = item.clone();
-                let cid = cid.clone();
 
                 lane_tasks.push(tokio::spawn(async move {
                     if lane_idx > 0 {
                         let stagger = Duration::from_millis((15 * lane_idx) as u64);
-                        tokio::select! {
-                            _ = tokio::time::sleep(stagger) => {}
-                            _ = course_notify.notified() => return,
-                            _ = stop_notify.notified() => return,
+                        if sleep_or_cancel_pair(stagger, &stop_flag, &stop_notify, &course_flag, &course_notify).await {
+                            return;
                         }
                     }
 
                     let mut retry_num: u32 = 0;
                     loop {
-                        if stop_flag.load(Ordering::Relaxed) || course_flag.load(Ordering::Relaxed) {
+                        let n_stop = stop_notify.notified();
+                        let n_course = course_notify.notified();
+                        tokio::pin!(n_stop, n_course);
+                        n_stop.as_mut().enable();
+                        n_course.as_mut().enable();
+
+                        if stop_flag.load(Ordering::Acquire) || course_flag.load(Ordering::Acquire) {
                             return;
                         }
 
@@ -397,18 +467,18 @@ async fn run_inner(
                                 Ok(p) => p,
                                 Err(_) => return,
                             },
-                            _ = course_notify.notified() => return,
-                            _ = stop_notify.notified() => return,
+                            _ = &mut n_course => return,
+                            _ = &mut n_stop => return,
                         };
 
-                        if stop_flag.load(Ordering::Relaxed) || course_flag.load(Ordering::Relaxed) {
+                        if stop_flag.load(Ordering::Acquire) || course_flag.load(Ordering::Acquire) {
                             drop(permit);
                             return;
                         }
 
                         let use_confirm = confirm_pending.swap(false, Ordering::SeqCst);
                         let cur_attempts = attempt_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                        emit_local(
+                        fin_ctx.emit_snap(
                             &item,
                             GrabState::Racing,
                             cur_attempts,
@@ -421,66 +491,16 @@ async fn run_inner(
                             .await;
                         drop(permit);
 
-                        if stop_flag.load(Ordering::Relaxed) || course_flag.load(Ordering::Relaxed) {
+                        if stop_flag.load(Ordering::Acquire) || course_flag.load(Ordering::Acquire) {
                             return;
                         }
 
                         let cur_mode = GrabMode::from_u8(live_mode.load(Ordering::Relaxed));
                         let cls = classify_attempt(&attempt, cur_mode);
 
-                        let do_finalize = |st: GrabState, msg: String| {
-                            let done_set = done_set.clone();
-                            let final_snaps = final_snaps.clone();
-                            let course_flag = course_flag.clone();
-                            let course_notify = course_notify.clone();
-                            let attempt_counter = attempt_counter.clone();
-                            let item = item.clone();
-                            let all_items = all_items.clone();
-                            let cancel_flags = cancel_flags.clone();
-                            let attempts_map = attempts_map.clone();
-                            let emit = emit.clone();
-                            let emit_local = emit_local.clone();
-                            let cid = cid.clone();
-                            let prune_enabled = config.conflict_aware_pruning;
-                            async move {
-                                let mut done = done_set.lock().await;
-                                if !done.insert(cid.clone()) {
-                                    return;
-                                }
-                                course_flag.store(true, Ordering::SeqCst);
-                                course_notify.notify_waiters();
-                                let s = emit_local(&item, st, attempt_counter.load(Ordering::Relaxed), course_start, msg.clone());
-                                final_snaps.lock().await.insert(cid.clone(), s);
-
-                                if st == GrabState::Succeeded {
-                                    emit(GrabEvent::Log(format!("✔ 抢课成功：《{}》（{msg}）", item.course.display_name())));
-                                    if prune_enabled {
-                                        for other in all_items.iter() {
-                                            let ocid = &other.course.course_id;
-                                            if ocid == &cid || done.contains(ocid) || !other.skip_on_conflict {
-                                                continue;
-                                            }
-                                            if let Some(d) = detect_pair_conflict(&other.course, &item.course) {
-                                                done.insert(ocid.clone());
-                                                if let Some((of, on)) = cancel_flags.get(ocid) {
-                                                    of.store(true, Ordering::SeqCst);
-                                                    on.notify_waiters();
-                                                }
-                                                let oa = attempts_map.get(ocid).map(|a| a.load(Ordering::Relaxed)).unwrap_or(0);
-                                                let reason = format!("动态剪枝：已抢到《{}》({})", item.course.display_name(), d.summary());
-                                                let os = emit_local(other, GrabState::SkippedConflict, oa, course_start, reason.clone());
-                                                final_snaps.lock().await.insert(ocid.clone(), os);
-                                                emit(GrabEvent::Log(format!("⇄ 自动跳过冲突备选《{}》：{reason}", other.course.display_name())));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        };
-
                         let wait_dur = match cls.decision {
                             ResponseDecision::Success => {
-                                do_finalize(GrabState::Succeeded, cls.reason).await;
+                                fin_ctx.finalize(&item, GrabState::Succeeded, course_start, cls.reason).await;
                                 return;
                             }
                             ResponseDecision::NeedConfirm => {
@@ -493,12 +513,14 @@ async fn run_inner(
                                     )));
                                     Duration::from_millis(20)
                                 } else {
-                                    do_finalize(GrabState::Failed, format!("需手动确认: {}", cls.reason)).await;
+                                    fin_ctx
+                                        .finalize(&item, GrabState::Failed, course_start, format!("需手动确认: {}", cls.reason))
+                                        .await;
                                     return;
                                 }
                             }
                             ResponseDecision::SessionExpired => {
-                                do_finalize(GrabState::Failed, cls.reason).await;
+                                fin_ctx.finalize(&item, GrabState::Failed, course_start, cls.reason).await;
                                 if !session_expired.swap(true, Ordering::SeqCst) {
                                     emit(GrabEvent::Log("⚠ 检测到登录态失效，已停止所有抢课任务。".into()));
                                     stop_flag.store(true, Ordering::SeqCst);
@@ -509,7 +531,7 @@ async fn run_inner(
                             }
                             ResponseDecision::TerminalFailure => {
                                 emit(GrabEvent::Log(format!("✖ 《{}》停止：{}", item.course.display_name(), cls.reason)));
-                                do_finalize(GrabState::Failed, cls.reason).await;
+                                fin_ctx.finalize(&item, GrabState::Failed, course_start, cls.reason).await;
                                 return;
                             }
                             ResponseDecision::RateLimited | ResponseDecision::Retry => {
@@ -524,7 +546,9 @@ async fn run_inner(
                                     let cnt = unk.1;
                                     drop(unk);
                                     if cnt >= config.unknown_response_limit {
-                                        do_finalize(GrabState::Failed, format!("连续未知响应({cnt}次): {}", cls.reason)).await;
+                                        fin_ctx
+                                            .finalize(&item, GrabState::Failed, course_start, format!("连续未知响应({cnt}次): {}", cls.reason))
+                                            .await;
                                         return;
                                     }
                                 } else {
@@ -549,15 +573,13 @@ async fn run_inner(
                                     let st = if attempt.error.is_some() { GrabState::BackingOff } else { GrabState::Racing };
                                     (Duration::from_millis(ms), st)
                                 };
-                                emit_local(&item, next_st, cur_attempts, course_start, cls.reason);
+                                fin_ctx.emit_snap(&item, next_st, cur_attempts, course_start, cls.reason);
                                 dur
                             }
                         };
 
-                        tokio::select! {
-                            _ = tokio::time::sleep(wait_dur) => {}
-                            _ = course_notify.notified() => return,
-                            _ = stop_notify.notified() => return,
+                        if sleep_or_cancel_pair(wait_dur, &stop_flag, &stop_notify, &course_flag, &course_notify).await {
+                            return;
                         }
                     }
                 }));
@@ -568,7 +590,9 @@ async fn run_inner(
             }
 
             if !done_set.lock().await.contains(&cid) {
-                finalize(GrabState::Cancelled, "已停止".into()).await;
+                fin_ctx
+                    .finalize(&item, GrabState::Cancelled, course_start, "已停止".into())
+                    .await;
             }
         }));
     }
@@ -591,6 +615,7 @@ async fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::api_client::CourseQuery;
     use crate::models::{AttemptResult, BatchInfo, GrabChannel, StudentInfo, TimeSlot};
     use async_trait::async_trait;
     use serde_json::json;
@@ -609,7 +634,7 @@ mod tests {
         async fn login_with_token(&self, _: &str, _: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> { unimplemented!() }
         async fn set_batch(&self, b: &BatchInfo) -> Result<BatchInfo, String> { Ok(b.clone()) }
         async fn sync_server_time(&self) -> Result<f64, String> { Ok(0.0) }
-        async fn search_courses(&self, _: &str, _: usize, _: usize, _: &str, _: &str, _: bool, _: bool) -> Result<(Vec<Course>, usize), String> { Ok((vec![], 0)) }
+        async fn search_courses(&self, _: &CourseQuery<'_>) -> Result<(Vec<Course>, usize), String> { Ok((vec![], 0)) }
         async fn get_selected_courses(&self) -> Result<Vec<Course>, String> { Ok(vec![]) }
         async fn get_server_favorites(&self) -> Result<Vec<Course>, String> { Ok(vec![]) }
         async fn add_server_favorite(&self, _: &Course) -> Result<(bool, String), String> { Ok((true, "".into())) }

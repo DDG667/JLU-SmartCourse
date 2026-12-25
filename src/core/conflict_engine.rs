@@ -121,10 +121,10 @@ pub fn build_queue_conflict_report(
         }
     }
 
-    for i in 0..queued_items.len() {
-        let ci = &queued_items[i].course;
-        for j in (i + 1)..queued_items.len() {
-            let cj = &queued_items[j].course;
+    for (i, item_i) in queued_items.iter().enumerate() {
+        let ci = &item_i.course;
+        for item_j in queued_items.iter().skip(i + 1) {
+            let cj = &item_j.course;
             if ci.course_id == cj.course_id {
                 continue;
             }
@@ -249,12 +249,15 @@ pub fn solve_conflict_free_plans(
     });
 
     let m = viable.len();
-    let mut conflict_mask: Vec<u64> = vec![0; m];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut conflict_mask: Vec<u64> = if m <= 28 { vec![0; m] } else { Vec::new() };
     let mut conflict_names: HashMap<(usize, usize), String> = HashMap::new();
     for i in 0..m {
         for j in (i + 1)..m {
             if detect_pair_conflict(&viable[i].course, &viable[j].course).is_some() {
-                if i < 64 && j < 64 {
+                adj[i].push(j);
+                adj[j].push(i);
+                if m <= 28 {
                     conflict_mask[i] |= 1u64 << j;
                     conflict_mask[j] |= 1u64 << i;
                 }
@@ -264,12 +267,15 @@ pub fn solve_conflict_free_plans(
         }
     }
 
-    let make_score = |mask: u64| -> (i64, i64, usize) {
+    type PlanScore = (i64, i64, usize);
+    type ChosenSet = (PlanScore, Vec<bool>);
+
+    let make_score_bits = |chosen: &[bool]| -> PlanScore {
         let mut pri: i64 = 0;
         let mut cred100: i64 = 0;
         let mut cnt: usize = 0;
-        for (idx, it) in viable.iter().enumerate().take(m.min(64)) {
-            if ((mask >> idx) & 1) != 0 {
+        for (idx, it) in viable.iter().enumerate() {
+            if chosen[idx] {
                 pri += it.priority as i64;
                 cred100 += (it.course.credits * 100.0).round() as i64;
                 cnt += 1;
@@ -282,7 +288,7 @@ pub fn solve_conflict_free_plans(
         }
     };
 
-    let mut chosen_sets: Vec<((i64, i64, usize), u64)> = Vec::new();
+    let mut chosen_sets: Vec<ChosenSet> = Vec::new();
 
     if m <= 28 {
         let weights: Vec<f64> = viable.iter().map(item_weight).collect();
@@ -299,8 +305,8 @@ pub fn solve_conflict_free_plans(
             conflict_mask: &'a [u64],
             nodes: usize,
             best_w: Vec<f64>,
-            chosen_sets: &'a mut Vec<((i64, i64, usize), u64)>,
-            make_score: &'a dyn Fn(u64) -> (i64, i64, usize),
+            chosen_sets: &'a mut Vec<ChosenSet>,
+            make_score_bits: &'a dyn Fn(&[bool]) -> PlanScore,
         }
 
         fn dfs(ctx: &mut Ctx<'_>, idx: usize, chosen: u64, blocked: u64, cur_w: f64) {
@@ -317,20 +323,26 @@ pub fn solve_conflict_free_plans(
                 let maximal = (0..ctx.m).all(|k| {
                     ((chosen >> k) & 1) != 0 || (ctx.conflict_mask[k] & chosen) != 0
                 });
-                if !maximal || ctx.chosen_sets.iter().any(|&(_, ex)| ex == chosen) {
+                if !maximal {
                     return;
                 }
-                let sc = (ctx.make_score)(chosen);
-                ctx.chosen_sets.push((sc, chosen));
+                let bits: Vec<bool> = (0..ctx.m).map(|k| ((chosen >> k) & 1) != 0).collect();
+                if ctx.chosen_sets.iter().any(|(_, ex)| ex == &bits) {
+                    return;
+                }
+                let sc = (ctx.make_score_bits)(&bits);
+                ctx.chosen_sets.push((sc, bits));
                 ctx.chosen_sets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 if ctx.chosen_sets.len() > ctx.top_k {
                     ctx.chosen_sets.pop();
                 }
                 ctx.best_w.clear();
-                for &(_, mk) in ctx.chosen_sets.iter() {
-                    let w: f64 = (0..ctx.m)
-                        .filter(|&b| ((mk >> b) & 1) != 0)
-                        .map(|b| ctx.weights[b])
+                for (_, bs) in ctx.chosen_sets.iter() {
+                    let w: f64 = bs
+                        .iter()
+                        .zip(ctx.weights.iter())
+                        .filter(|(&on, _)| on)
+                        .map(|(_, &wt)| wt)
                         .sum();
                     ctx.best_w.push(w);
                 }
@@ -358,29 +370,32 @@ pub fn solve_conflict_free_plans(
             nodes: 0,
             best_w: Vec::new(),
             chosen_sets: &mut chosen_sets,
-            make_score: &make_score,
+            make_score_bits: &make_score_bits,
         };
         dfs(&mut ctx, 0, 0, 0, 0.0);
     } else {
-        let cap = m.min(64);
         let starts: Vec<Option<usize>> = std::iter::once(None)
-            .chain((0..cap.min(20)).map(Some))
+            .chain((0..m.min(20)).map(Some))
             .collect();
         for forced in starts {
-            let mut chosen = 0u64;
-            let mut blocked = 0u64;
+            let mut chosen = vec![false; m];
+            let mut blocked = vec![false; m];
             if let Some(f) = forced {
-                chosen |= 1u64 << f;
-                blocked |= conflict_mask[f];
-            }
-            for idx in 0..cap {
-                if ((blocked >> idx) & 1) == 0 && ((chosen >> idx) & 1) == 0 {
-                    chosen |= 1u64 << idx;
-                    blocked |= conflict_mask[idx];
+                chosen[f] = true;
+                for &nb in &adj[f] {
+                    blocked[nb] = true;
                 }
             }
-            if !chosen_sets.iter().any(|&(_, ex)| ex == chosen) {
-                let sc = make_score(chosen);
+            for idx in 0..m {
+                if !blocked[idx] && !chosen[idx] {
+                    chosen[idx] = true;
+                    for &nb in &adj[idx] {
+                        blocked[nb] = true;
+                    }
+                }
+            }
+            if !chosen_sets.iter().any(|(_, ex)| ex == &chosen) {
+                let sc = make_score_bits(&chosen);
                 chosen_sets.push((sc, chosen));
                 chosen_sets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 if chosen_sets.len() > top_k {
@@ -391,15 +406,17 @@ pub fn solve_conflict_free_plans(
     }
 
     let mut plans = Vec::with_capacity(chosen_sets.len());
-    for (_, mask) in chosen_sets {
-        let chosen_idx: Vec<usize> = (0..m.min(64))
-            .filter(|&i| ((mask >> i) & 1) != 0)
+    for (_, bits) in chosen_sets {
+        let chosen_idx: Vec<usize> = bits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &on)| on.then_some(i))
             .collect();
         let included: Vec<GrabItem> = chosen_idx.iter().map(|&i| viable[i].clone()).collect();
         let mut excluded = fixed_excluded.clone();
 
-        for i in 0..m {
-            if i < 64 && ((mask >> i) & 1) != 0 {
+        for (i, item) in viable.iter().enumerate() {
+            if bits[i] {
                 continue;
             }
             let reasons: Vec<String> = chosen_idx
@@ -413,7 +430,7 @@ pub fn solve_conflict_free_plans(
             } else {
                 reasons.join("；")
             };
-            excluded.push((viable[i].clone(), reason));
+            excluded.push((item.clone(), reason));
         }
 
         let total_priority: i32 = included.iter().map(|it| it.priority).sum();
@@ -500,12 +517,34 @@ mod tests {
         let mut c = GrabItem::new(mk_course("C", "KC", "C", vec![mk_slot(&[1, 2], 3, 3, 4)], 2.0), Default::default());
         c.priority = 50;
 
-        let p_pri = solve_conflict_free_plans(&[sel.clone()], &[bad.clone(), a.clone(), b.clone(), c.clone()], 3, false);
+        let p_pri = solve_conflict_free_plans(std::slice::from_ref(&sel), &[bad.clone(), a.clone(), b.clone(), c.clone()], 3, false);
         assert_eq!(p_pri[0].total_priority, 150);
         assert_eq!(p_pri[0].items.len(), 2);
 
         let p_cred = solve_conflict_free_plans(&[sel], &[bad, a, b, c], 3, true);
         assert!((p_cred[0].total_credits - 6.0).abs() < 0.01);
         assert_eq!(p_cred[0].items.len(), 2);
+    }
+
+    #[test]
+    fn test_solver_handles_more_than_64_candidates() {
+        let mut cands = Vec::new();
+        for i in 0..70u8 {
+            let day = (i / 10) + 1;
+            let sec = (i % 10) + 1;
+            cands.push(GrabItem::new(
+                mk_course(
+                    &format!("ID_{i}"),
+                    &format!("K_{i}"),
+                    &format!("C_{i}"),
+                    vec![mk_slot(&[1], day, sec, sec)],
+                    1.0,
+                ),
+                Default::default(),
+            ));
+        }
+        let plans = solve_conflict_free_plans(&[], &cands, 2, false);
+        assert_eq!(plans[0].items.len(), 70);
+        assert!(plans[0].excluded.is_empty());
     }
 }

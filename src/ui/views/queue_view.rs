@@ -13,7 +13,7 @@ use crate::ui::theme::TN;
 
 #[derive(Clone)]
 pub enum PendingQueueConfirm {
-    Remove(Course),
+    Remove(Box<Course>),
     ClearAll(usize),
 }
 
@@ -138,8 +138,7 @@ pub fn render_queue_view(
             let right_w = 264.0_f32;
             let left_w = (inner_w - switch_w - right_w - 16.0).max(160.0);
 
-            for idx in 0..len {
-                let it = &mut items[idx];
+            for (idx, it) in items.iter_mut().enumerate() {
                 let cid = it.course.course_id.clone();
                 let summary = report.per_course.get(&cid);
 
@@ -236,7 +235,7 @@ pub fn render_queue_view(
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     if m3_danger_button(ui, "移除").clicked() {
-                                        *pending_confirm = Some(PendingQueueConfirm::Remove(it.course.clone()));
+                                        *pending_confirm = Some(PendingQueueConfirm::Remove(Box::new(it.course.clone())));
                                     }
                                     ui.add_enabled_ui(idx + 1 < len, |ui| {
                                         if m3_outlined_button(ui, "↓").clicked() {

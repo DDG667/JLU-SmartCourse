@@ -67,7 +67,7 @@ impl GrabViewState {
             }
         } else {
             self.snapshots.push(snap);
-            self.snapshots.sort_by(|a, b| b.priority.cmp(&a.priority));
+            self.snapshots.sort_by_key(|s| std::cmp::Reverse(s.priority));
         }
     }
 

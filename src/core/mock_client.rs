@@ -10,7 +10,7 @@ use rand::Rng;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::core::api_client::CourseApiClient;
+use crate::core::api_client::{CourseApiClient, CourseQuery};
 use crate::core::conflict_engine::detect_pair_conflict;
 use crate::models::{AttemptResult, BatchInfo, Course, GrabChannel, StudentInfo};
 
@@ -20,7 +20,7 @@ fn bits(weeks: &[u8]) -> String {
         .collect()
 }
 
-fn sksj(weeks: &[u8], label: &str, day: u8, s: u8, e: u8, loc: &str, kcm: &str, kxh: &str, id: &str) -> Value {
+fn sksj(weeks: &[u8], label: &str, (day, s, e): (u8, u8, u8), (loc, kcm, kxh, id): (&str, &str, &str, &str)) -> Value {
     json!({
         "SKZC": bits(weeks),
         "SKZCMC": label,
@@ -49,8 +49,8 @@ fn build_demo_catalog() -> Vec<Course> {
             "KRL":120,"YXRS":115,"SFYX":"1",
             "YPSJDD":"1-16周 星期一 第1-2节 逸夫楼A301, 1-16周 星期三 第3-4节 逸夫楼A301",
             "SKSJ":[
-                sksj(&all,"1-16周",1,1,2,"逸夫楼A301","高等数学B(下)","01","DEMO_SEL_01"),
-                sksj(&all,"1-16周",3,3,4,"逸夫楼A301","高等数学B(下)","01","DEMO_SEL_01"),
+                sksj(&all,"1-16周",(1,1,2),("逸夫楼A301","高等数学B(下)","01","DEMO_SEL_01")),
+                sksj(&all,"1-16周",(3,3,4),("逸夫楼A301","高等数学B(下)","01","DEMO_SEL_01")),
             ]
         }),
         json!({
@@ -59,8 +59,8 @@ fn build_demo_catalog() -> Vec<Course> {
             "KRL":90,"YXRS":88,"SFYX":"1",
             "YPSJDD":"1-16周 星期二 第3-4节 计算机楼B204, 1-16周 星期四 第1-2节 计算机楼B204",
             "SKSJ":[
-                sksj(&all,"1-16周",2,3,4,"计算机楼B204","数据结构与算法","02","DEMO_SEL_02"),
-                sksj(&all,"1-16周",4,1,2,"计算机楼B204","数据结构与算法","02","DEMO_SEL_02"),
+                sksj(&all,"1-16周",(2,3,4),("计算机楼B204","数据结构与算法","02","DEMO_SEL_02")),
+                sksj(&all,"1-16周",(4,1,2),("计算机楼B204","数据结构与算法","02","DEMO_SEL_02")),
             ]
         }),
         json!({
@@ -68,14 +68,14 @@ fn build_demo_catalog() -> Vec<Course> {
             "XQ":"中心校区","XF":2.0,"KCXZ":"必修","KCLB":"外语","teachingClassType":"TJKC",
             "KRL":60,"YXRS":55,"SFYX":"1",
             "YPSJDD":"1-16周 星期五 第1-2节 经信楼C201",
-            "SKSJ":[sksj(&all,"1-16周",5,1,2,"经信楼C201","大学英语IV","08","DEMO_SEL_03")]
+            "SKSJ":[sksj(&all,"1-16周",(5,1,2),("经信楼C201","大学英语IV","08","DEMO_SEL_03"))]
         }),
         json!({
             "JXBID":"DEMO_SEL_04","KCH":"0809015","KCM":"计算机组成原理实验","KXH":"01","SKJS":"赵宏达",
             "XQ":"中心校区","XF":1.5,"KCXZ":"限选","KCLB":"实验","teachingClassType":"TJKC",
             "KRL":40,"YXRS":39,"SFYX":"1",
             "YPSJDD":"1-16周(单) 星期三 第5-6节 计算机楼A405",
-            "SKSJ":[sksj(&odd,"1-16周(单)",3,5,6,"计算机楼A405","计算机组成原理实验","01","DEMO_SEL_04")]
+            "SKSJ":[sksj(&odd,"1-16周(单)",(3,5,6),("计算机楼A405","计算机组成原理实验","01","DEMO_SEL_04"))]
         }),
         // Server favorites (3) — assigned across JLU real categories
         json!({
@@ -83,21 +83,21 @@ fn build_demo_catalog() -> Vec<Course> {
             "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"TSJYHXKC",
             "KRL":100,"YXRS":94,"SFSC":"1",
             "YPSJDD":"1-16周 星期二 第5-6节 逸夫楼B102",
-            "SKSJ":[sksj(&all,"1-16周",2,5,6,"逸夫楼B102","人工智能导论与前沿","01","DEMO_XG_01")]
+            "SKSJ":[sksj(&all,"1-16周",(2,5,6),("逸夫楼B102","人工智能导论与前沿","01","DEMO_XG_01"))]
         }),
         json!({
             "JXBID":"DEMO_XG_02","KCH":"9001002","KCM":"博弈论与策略思维","KXH":"01","SKJS":"孙博闻",
             "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"TSJYHXKC",
             "KRL":80,"YXRS":76,"SFSC":"1",
             "YPSJDD":"1-16周 星期二 第5-6节 经信楼D305",
-            "SKSJ":[sksj(&all,"1-16周",2,5,6,"经信楼D305","博弈论与策略思维","01","DEMO_XG_02")]
+            "SKSJ":[sksj(&all,"1-16周",(2,5,6),("经信楼D305","博弈论与策略思维","01","DEMO_XG_02"))]
         }),
         json!({
             "JXBID":"DEMO_XG_03","KCH":"9001003","KCM":"电影音乐鉴赏","KXH":"01","SKJS":"周韵",
             "XQ":"中心校区","XF":1.5,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"MYLKC",
             "KRL":120,"YXRS":110,"SFSC":"1",
             "YPSJDD":"1-16周 星期一 第1-2节 第三教学楼201",
-            "SKSJ":[sksj(&all,"1-16周",1,1,2,"第三教学楼201","电影音乐鉴赏","01","DEMO_XG_03")]
+            "SKSJ":[sksj(&all,"1-16周",(1,1,2),("第三教学楼201","电影音乐鉴赏","01","DEMO_XG_03"))]
         }),
         // Extra catalog courses
         json!({
@@ -105,77 +105,77 @@ fn build_demo_catalog() -> Vec<Course> {
             "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"自然科学","teachingClassType":"TSJYHXKC",
             "KRL":60,"YXRS":55,
             "YPSJDD":"2-16周(双) 星期三 第5-6节 理化楼A101",
-            "SKSJ":[sksj(&even,"2-16周(双)",3,5,6,"理化楼A101","量子计算入门","01","DEMO_XG_04")]
+            "SKSJ":[sksj(&even,"2-16周(双)",(3,5,6),("理化楼A101","量子计算入门","01","DEMO_XG_04"))]
         }),
         json!({
             "JXBID":"DEMO_XG_05","KCH":"9001005","KCM":"中国古典诗词赏析","KXH":"01","SKJS":"吴清雅",
             "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"人文社科","teachingClassType":"TSJYFHXKC",
             "KRL":100,"YXRS":100,
             "YPSJDD":"1-16周 星期四 第5-6节 东荣会议中心102",
-            "SKSJ":[sksj(&all,"1-16周",4,5,6,"东荣会议中心102","中国古典诗词赏析","01","DEMO_XG_05")]
+            "SKSJ":[sksj(&all,"1-16周",(4,5,6),("东荣会议中心102","中国古典诗词赏析","01","DEMO_XG_05"))]
         }),
         json!({
             "JXBID":"DEMO_XG_06","KCH":"9001006","KCM":"心理健康与压力管理","KXH":"01","SKJS":"郭晓萌",
             "XQ":"中心校区","XF":1.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"TSJYFHXKC",
             "KRL":90,"YXRS":72,
             "YPSJDD":"1-8周 星期四 第5-6节 经信楼A204",
-            "SKSJ":[sksj(&w1_8,"1-8周",4,5,6,"经信楼A204","心理健康与压力管理","01","DEMO_XG_06")]
+            "SKSJ":[sksj(&w1_8,"1-8周",(4,5,6),("经信楼A204","心理健康与压力管理","01","DEMO_XG_06"))]
         }),
         json!({
             "JXBID":"DEMO_XG_07","KCH":"9001007","KCM":"摄影构图与后期艺术","KXH":"01","SKJS":"黄俊杰",
             "XQ":"南岭校区","XF":2.0,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"MYLKC",
             "KRL":50,"YXRS":47,
             "YPSJDD":"1-16周 星期一 第9-10节 逸夫楼C108",
-            "SKSJ":[sksj(&all,"1-16周",1,9,10,"逸夫楼C108","摄影构图与后期艺术","01","DEMO_XG_07")]
+            "SKSJ":[sksj(&all,"1-16周",(1,9,10),("逸夫楼C108","摄影构图与后期艺术","01","DEMO_XG_07"))]
         }),
         json!({
             "JXBID":"DEMO_XG_08","KCH":"9001007","KCM":"摄影构图与后期艺术","KXH":"02","SKJS":"黄俊杰",
             "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"MYLKC",
             "KRL":50,"YXRS":42,
             "YPSJDD":"1-16周 星期五 第9-10节 经信楼B301",
-            "SKSJ":[sksj(&all,"1-16周",5,9,10,"经信楼B301","摄影构图与后期艺术","02","DEMO_XG_08")]
+            "SKSJ":[sksj(&all,"1-16周",(5,9,10),("经信楼B301","摄影构图与后期艺术","02","DEMO_XG_08"))]
         }),
         json!({
             "JXBID":"DEMO_XG_09","KCH":"9001009","KCM":"新时代中国特色社会主义专题","KXH":"01","SKJS":"郑泽宇",
             "XQ":"中心校区","XF":2.0,"KCXZ":"限选","KCLB":"思政","teachingClassType":"SZXZBXK",
             "KRL":80,"YXRS":68,
             "YPSJDD":"9-16周 星期四 第5-6节 经信楼C105",
-            "SKSJ":[sksj(&w9_16,"9-16周",4,5,6,"经信楼C105","新时代中国特色社会主义专题","01","DEMO_XG_09")]
+            "SKSJ":[sksj(&w9_16,"9-16周",(4,5,6),("经信楼C105","新时代中国特色社会主义专题","01","DEMO_XG_09"))]
         }),
         json!({
             "JXBID":"DEMO_XG_10","KCH":"9001010","KCM":"创新创业实战工作坊","KXH":"01","SKJS":"刘天宇",
             "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"双创","teachingClassType":"XGKC",
             "KRL":60,"YXRS":50,
             "YPSJDD":"9-16周 星期二 第5-6节 创新创业中心203",
-            "SKSJ":[sksj(&w9_16,"9-16周",2,5,6,"创新创业中心203","创新创业实战工作坊","01","DEMO_XG_10")]
+            "SKSJ":[sksj(&w9_16,"9-16周",(2,5,6),("创新创业中心203","创新创业实战工作坊","01","DEMO_XG_10"))]
         }),
         json!({
             "JXBID":"DEMO_TY_01","KCH":"0000101","KCM":"羽毛球(初级)","KXH":"03","SKJS":"韩冰",
             "XQ":"中心校区","XF":1.0,"KCXZ":"必修","KCLB":"体育","teachingClassType":"TYKC",
             "KRL":35,"YXRS":33,
             "YPSJDD":"1-16周 星期五 第5-6节 体育馆二楼",
-            "SKSJ":[sksj(&all,"1-16周",5,5,6,"体育馆二楼","羽毛球(初级)","03","DEMO_TY_01")]
+            "SKSJ":[sksj(&all,"1-16周",(5,5,6),("体育馆二楼","羽毛球(初级)","03","DEMO_TY_01"))]
         }),
         json!({
             "JXBID":"DEMO_TY_02","KCH":"0000102","KCM":"网球(初级)","KXH":"01","SKJS":"马超",
             "XQ":"中心校区","XF":1.0,"KCXZ":"必修","KCLB":"体育","teachingClassType":"TYKC",
             "KRL":30,"YXRS":28,
             "YPSJDD":"1-16周 星期五 第5-6节 中心网球场",
-            "SKSJ":[sksj(&all,"1-16周",5,5,6,"中心网球场","网球(初级)","01","DEMO_TY_02")]
+            "SKSJ":[sksj(&all,"1-16周",(5,5,6),("中心网球场","网球(初级)","01","DEMO_TY_02"))]
         }),
         json!({
             "JXBID":"DEMO_TJ_01","KCH":"0809020","KCM":"数据库系统概论","KXH":"01","SKJS":"高文华",
             "XQ":"中心校区","XF":3.0,"KCXZ":"限选","KCLB":"专业选修","teachingClassType":"TJKC",
             "KRL":80,"YXRS":71,
             "YPSJDD":"1-16周 星期一 第5-6节 计算机楼B301",
-            "SKSJ":[sksj(&all,"1-16周",1,5,6,"计算机楼B301","数据库系统概论","01","DEMO_TJ_01")]
+            "SKSJ":[sksj(&all,"1-16周",(1,5,6),("计算机楼B301","数据库系统概论","01","DEMO_TJ_01"))]
         }),
         json!({
             "JXBID":"DEMO_ALL_01","KCH":"0809099","KCM":"机器学习工程实践","KXH":"01","SKJS":"沈逸凡",
             "XQ":"中心校区","XF":3.0,"KCXZ":"选修","KCLB":"前沿课程","teachingClassType":"ALLKC",
             "KRL":70,"YXRS":65,
             "YPSJDD":"1-16周 星期三 第9-10节 计算机楼A101",
-            "SKSJ":[sksj(&all,"1-16周",3,9,10,"计算机楼A101","机器学习工程实践","01","DEMO_ALL_01")]
+            "SKSJ":[sksj(&all,"1-16周",(3,9,10),("计算机楼A101","机器学习工程实践","01","DEMO_ALL_01"))]
         }),
     ];
 
@@ -307,16 +307,14 @@ impl CourseApiClient for MockCourseApiClient {
         Ok(18.0) // Simulate server 18ms ahead
     }
 
-    async fn search_courses(
-        &self,
-        teaching_class_type: &str,
-        page: usize,
-        page_size: usize,
-        keyword: &str,
-        campus: &str,
-        only_available: bool,
-        only_no_conflict: bool,
-    ) -> Result<(Vec<Course>, usize), String> {
+    async fn search_courses(&self, query: &CourseQuery<'_>) -> Result<(Vec<Course>, usize), String> {
+        let teaching_class_type = query.teaching_class_type;
+        let page = query.page;
+        let page_size = query.page_size;
+        let keyword = query.keyword;
+        let campus = query.campus;
+        let only_available = query.only_available;
+        let only_no_conflict = query.only_no_conflict;
         tokio::time::sleep(Duration::from_millis((30.0 * self.latency_scale) as u64)).await;
         let st = self.state.lock().await;
         let selected: Vec<Course> = st.catalog.iter().filter(|c| c.is_selected).cloned().collect();

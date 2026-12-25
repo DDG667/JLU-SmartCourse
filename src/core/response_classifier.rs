@@ -70,6 +70,17 @@ fn contains_any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| text.contains(p))
 }
 
+fn is_token_expired(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("token")
+        && (msg.contains("无效")
+            || msg.contains("失效")
+            || msg.contains("过期")
+            || msg.contains("错误")
+            || lower.contains("invalid")
+            || lower.contains("expired"))
+}
+
 fn summarize(text: &str) -> String {
     if text.trim().is_empty() {
         return "空响应".to_string();
@@ -183,7 +194,7 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
                 retry_after_sec: None,
             };
         }
-        if contains_any(msg, SESSION_EXPIRED) {
+        if contains_any(msg, SESSION_EXPIRED) || is_token_expired(msg) {
             return Classification {
                 decision: ResponseDecision::SessionExpired,
                 reason: msg.to_string(),
@@ -279,5 +290,7 @@ mod tests {
         assert_eq!(classify_attempt(&r503, GrabMode::Rush).decision, ResponseDecision::Retry);
         let html = AttemptResult { status_code: Some(200), body: "<html>login xsxkapp</html>".into(), error: None, retry_after_sec: None };
         assert_eq!(classify_attempt(&html, GrabMode::Rush).decision, ResponseDecision::SessionExpired);
+        assert_eq!(classify_attempt(&mk(500, "Token已失效"), GrabMode::Rush).decision, ResponseDecision::SessionExpired);
+        assert_eq!(classify_attempt(&mk(500, "Invalid token"), GrabMode::Rush).decision, ResponseDecision::SessionExpired);
     }
 }

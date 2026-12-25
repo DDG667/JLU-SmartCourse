@@ -10,7 +10,7 @@ use base64::Engine;
 use chrono::{DateTime, Local};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Stroke, Vec2};
 
-use crate::core::api_client::{CourseApiClient, JluApiClient, DEFAULT_BASE_URL};
+use crate::core::api_client::{CourseApiClient, CourseQuery, JluApiClient, DEFAULT_BASE_URL};
 use crate::core::conflict_engine::detect_pair_conflict;
 use crate::core::grab_engine::{ConcurrentGrabEngine, GrabEvent, GrabHandle};
 use crate::core::mock_client::MockCourseApiClient;
@@ -30,7 +30,9 @@ use crate::ui::views::queue_view::{
 };
 use crate::ui::views::search_view::{render_search_view, SearchAction, SearchViewState};
 use crate::ui::views::selected_view::{render_selected_view, SelectedAction};
-use crate::ui::views::settings_view::{render_settings_view, SettingsAction, SettingsViewState};
+use crate::ui::views::settings_view::{
+    render_settings_view, SettingsAction, SettingsContext, SettingsViewState,
+};
 use crate::ui::views::timetable_view::{render_timetable_view, TimetableAction, TimetableViewState};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -141,24 +143,32 @@ impl SmartCourseApp {
         apply_ui_preferences(&cc.egui_ctx, settings.compact_ui, settings.always_show_scrollbar);
         cc.egui_ctx.set_zoom_factor(settings.ui_scale);
 
-        let mut login_state = LoginViewState::default();
-        login_state.remember_user = settings.remember_username;
-        login_state.remember_password = settings.remember_password;
-        if settings.remember_username {
-            login_state.username = settings.last_username.clone();
-        }
-        if settings.remember_password && !settings.encrypted_password.is_empty() {
-            login_state.password = storage.decrypt_password_from_storage(&settings.encrypted_password);
-        }
-        login_state.loaded_font_name = loaded_font;
+        let login_state = LoginViewState {
+            remember_user: settings.remember_username,
+            remember_password: settings.remember_password,
+            username: if settings.remember_username {
+                settings.last_username.clone()
+            } else {
+                String::new()
+            },
+            password: if settings.remember_password && !settings.encrypted_password.is_empty() {
+                storage.decrypt_password_from_storage(&settings.encrypted_password)
+            } else {
+                String::new()
+            },
+            loaded_font_name: loaded_font,
+            ..Default::default()
+        };
 
-        let mut search_state = SearchViewState::default();
-        search_state.page_size = settings.search_page_size;
+        let search_state = SearchViewState {
+            page_size: settings.search_page_size,
+            ..Default::default()
+        };
 
         let grab_state = GrabViewState::from_config(settings.grab_config.clone());
         let settings_state = SettingsViewState::new(settings.ui_scale);
         let last_applied_zoom = settings.ui_scale;
-        let live_client = Arc::new(JluApiClient::new(DEFAULT_BASE_URL, false));
+        let live_client = Arc::new(JluApiClient::new(DEFAULT_BASE_URL, settings.verify_ssl));
 
         let app = Self {
             rt,
@@ -367,13 +377,53 @@ impl SmartCourseApp {
         });
     }
 
+    fn reset_session_state(&mut self) {
+        if let Some(ref h) = self.grab_handle {
+            h.stop();
+        }
+        self.grab_handle = None;
+        self.grab_state.running = false;
+        self.grab_state.countdown_sec = None;
+        self.grab_state.snapshots.clear();
+        self.active_client = None;
+        self.live_client = Arc::new(JluApiClient::new(DEFAULT_BASE_URL, self.settings.verify_ssl));
+        self.student = StudentInfo::default();
+        self.batches.clear();
+        self.current_batch = None;
+        self.server_offset_ms = 0.0;
+        self.selected_courses.clear();
+        self.server_favorites.clear();
+        self.grab_items.clear();
+        self.search_state.results.clear();
+        self.search_state.total = 0;
+        self.timetable_state.preview_course = None;
+        self.timetable_state.active_cell = None;
+        self.pending_drop = None;
+        self.pending_queue_confirm = None;
+        self.solver_state.open = false;
+        self.login_state.captcha.clear();
+        self.login_state.token.clear();
+        self.login_state.cookie.clear();
+        self.screen = Screen::Login;
+        self.spawn_fetch_captcha();
+    }
+
     fn spawn_search(&mut self, class_type: String, page: usize, page_size: usize, keyword: String, only_avail: bool) {
         let Some(client) = self.active_client.clone() else { return };
         self.search_state.loading = true;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
+            let q = CourseQuery {
+                teaching_class_type: &class_type,
+                page,
+                page_size,
+                keyword: &keyword,
+                campus: "",
+                only_available: only_avail,
+                only_no_conflict: false,
+            };
             let res = client
-                .search_courses(&class_type, page, page_size, &keyword, "", only_avail, false)
+                .search_courses(&q)
                 .await
                 .map(|(cs, total)| (cs, total, page));
             let _ = tx.send(AppEvent::SearchDone(res));
@@ -591,7 +641,13 @@ impl SmartCourseApp {
                             if let Some(client) = self.active_client.clone() {
                                 let tx = self.tx.clone();
                                 self.rt.spawn(async move {
-                                    if let Ok((list, _)) = client.search_courses("XGKC", 1, 30, "", "", false, false).await {
+                                    let q = CourseQuery {
+                                        teaching_class_type: "XGKC",
+                                        page: 1,
+                                        page_size: 30,
+                                        ..Default::default()
+                                    };
+                                    if let Ok((list, _)) = client.search_courses(&q).await {
                                         let _ = tx.send(AppEvent::DemoExtraLoaded(list));
                                     }
                                 });
@@ -818,7 +874,7 @@ impl SmartCourseApp {
                             .unwrap_or(0.0)
                             + self.server_offset_ms;
                         let secs = (server_ms / 1000.0) as i64;
-                        let nsecs = ((server_ms % 1000.0).max(0.0) as u32) * 1_000_000;
+                        let nsecs = (((server_ms % 1000.0).max(0.0) as u32) * 1_000_000).min(999_999_999);
                         let ts_str = DateTime::from_timestamp(secs, nsecs)
                             .map(|dt| dt.with_timezone(&Local).format("%H:%M:%S").to_string())
                             .unwrap_or_else(|| "--:--:--".into());
@@ -976,6 +1032,7 @@ impl SmartCourseApp {
                             self.persist_queue();
                         }
                         TimetableAction::AddPreviewToQueue(c) => {
+                            let c = *c;
                             if !self.grab_items.iter().any(|it| it.course.course_id == c.course_id) {
                                 let name = c.display_name();
                                 self.grab_items.push(GrabItem::new(c, self.settings.default_channel));
@@ -1017,7 +1074,7 @@ impl SmartCourseApp {
                     match render_selected_view(ui, ctx, &self.selected_courses, &mut self.pending_drop) {
                         SelectedAction::None => {}
                         SelectedAction::Refresh => self.spawn_refresh_selected(),
-                        SelectedAction::Drop(c) => self.spawn_drop(c),
+                        SelectedAction::Drop(c) => self.spawn_drop(*c),
                     }
                 }
                 NavPage::Settings => {
@@ -1027,9 +1084,11 @@ impl SmartCourseApp {
                         &mut self.settings_state,
                         &mut self.settings,
                         &mut self.grab_state.config,
-                        &self.storage.base_dir,
-                        self.login_state.loaded_font_name.as_deref(),
-                        self.grab_state.running,
+                        SettingsContext {
+                            data_dir: &self.storage.base_dir,
+                            loaded_font: self.login_state.loaded_font_name.as_deref(),
+                            is_grab_running: self.grab_state.running,
+                        },
                     ) {
                         SettingsAction::None => {}
                         SettingsAction::Changed => {
@@ -1038,6 +1097,12 @@ impl SmartCourseApp {
                             self.settings.keepalive_interval_secs =
                                 self.settings.keepalive_interval_secs.clamp(30, 300);
                             self.search_state.page_size = self.settings.search_page_size;
+                            if self.active_client.is_none() {
+                                self.live_client = Arc::new(JluApiClient::new(
+                                    DEFAULT_BASE_URL,
+                                    self.settings.verify_ssl,
+                                ));
+                            }
                             apply_ui_preferences(
                                 ctx,
                                 self.settings.compact_ui,
@@ -1078,7 +1143,14 @@ impl SmartCourseApp {
                             self.settings.search_page_size = defaults.search_page_size;
                             self.settings.keepalive_enabled = defaults.keepalive_enabled;
                             self.settings.keepalive_interval_secs = defaults.keepalive_interval_secs;
+                            self.settings.verify_ssl = defaults.verify_ssl;
                             self.settings.grab_config = defaults.grab_config;
+                            if self.active_client.is_none() {
+                                self.live_client = Arc::new(JluApiClient::new(
+                                    DEFAULT_BASE_URL,
+                                    self.settings.verify_ssl,
+                                ));
+                            }
                             if !self.grab_state.running {
                                 self.grab_state.config = self.settings.grab_config.clone();
                                 self.grab_state.scavenge_mode =
@@ -1120,14 +1192,7 @@ impl SmartCourseApp {
                 "确认切换",
             ) {
                 if confirmed {
-                    if let Some(ref h) = self.grab_handle {
-                        h.stop();
-                    }
-                    self.grab_handle = None;
-                    self.grab_state.running = false;
-                    self.active_client = None;
-                    self.screen = Screen::Login;
-                    self.spawn_fetch_captcha();
+                    self.reset_session_state();
                 }
                 self.confirm_switch_account = false;
             }
@@ -1183,12 +1248,8 @@ impl eframe::App for SmartCourseApp {
                         let lbl = format!("{} ({}) · {}", self.student.name, self.student.student_id, self.student.college);
                         match render_batch_view(ui, &self.batches, &lbl) {
                             BatchAction::None => {}
-                            BatchAction::Select(b) => self.spawn_enter_batch(b),
-                            BatchAction::BackToLogin => {
-                                self.active_client = None;
-                                self.screen = Screen::Login;
-                                self.spawn_fetch_captcha();
-                            }
+                            BatchAction::Select(b) => self.spawn_enter_batch(*b),
+                            BatchAction::BackToLogin => self.reset_session_state(),
                         }
                     });
             }

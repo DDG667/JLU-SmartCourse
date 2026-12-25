@@ -12,7 +12,7 @@ use crate::models::{count_course_groups, BatchInfo, Course, CourseGroup, GrabIte
 use crate::ui::components::{
     m3_card, m3_filled_button_full, m3_outlined_button, m3_status_pill, m3_tonal_button,
 };
-use crate::ui::theme::TN;
+use crate::ui::theme::{course_group_colors, TN};
 
 const TEAL_ACCENT: Color32 = Color32::from_rgb(0x66, 0xcc, 0xcc);
 const TRACK_SLATE: Color32 = Color32::from_rgb(0x36, 0x41, 0x5e);
@@ -35,15 +35,14 @@ fn format_credit_target(v: f32) -> String {
     }
 }
 
-fn group_badge_colors(g: CourseGroup) -> (Color32, Color32) {
-    match g {
-        CourseGroup::Required => (TN::PRIMARY_CONTAINER, TN::PRIMARY),
-        CourseGroup::Tongshi => (TN::TERTIARY_CONTAINER, TN::TERTIARY),
-        CourseGroup::NonTongshi => (TN::SURFACE_HIGHEST, TN::ON_SURFACE),
-        CourseGroup::Meiyu => (TN::SECONDARY_CONTAINER, TN::SECONDARY),
-        CourseGroup::Sizheng => (TN::WARNING_CONTAINER, TN::WARNING),
-        CourseGroup::Other => (TN::SURFACE_HIGH, TN::ON_SURFACE_MUTED),
-    }
+struct RingArcSpec {
+    center: Pos2,
+    inner_r: f32,
+    outer_r: f32,
+    start_ang: f32,
+    sweep: f32,
+    segments: usize,
+    color: Color32,
 }
 
 fn draw_avatar_badge(ui: &mut egui::Ui) {
@@ -71,31 +70,22 @@ fn draw_avatar_badge(ui: &mut egui::Ui) {
     p.circle_filled(Pos2::new(c.x, rect.top() + 25.0), 11.5, TN::TERTIARY);
 }
 
-fn draw_ring_arc(
-    painter: &egui::Painter,
-    center: Pos2,
-    inner_r: f32,
-    outer_r: f32,
-    start_ang: f32,
-    sweep: f32,
-    segments: usize,
-    color: Color32,
-) {
-    if sweep <= 0.0005 || segments == 0 {
+fn draw_ring_arc(painter: &egui::Painter, spec: RingArcSpec) {
+    if spec.sweep <= 0.0005 || spec.segments == 0 {
         return;
     }
-    for i in 0..segments {
-        let a0 = start_ang + sweep * (i as f32 / segments as f32);
-        let a1 = start_ang + sweep * ((i + 1) as f32 / segments as f32);
+    for i in 0..spec.segments {
+        let a0 = spec.start_ang + spec.sweep * (i as f32 / spec.segments as f32);
+        let a1 = spec.start_ang + spec.sweep * ((i + 1) as f32 / spec.segments as f32);
         let (s0, c0) = a0.sin_cos();
         let (s1, c1) = a1.sin_cos();
         let pts = vec![
-            Pos2::new(center.x + inner_r * c0, center.y + inner_r * s0),
-            Pos2::new(center.x + outer_r * c0, center.y + outer_r * s0),
-            Pos2::new(center.x + outer_r * c1, center.y + outer_r * s1),
-            Pos2::new(center.x + inner_r * c1, center.y + inner_r * s1),
+            Pos2::new(spec.center.x + spec.inner_r * c0, spec.center.y + spec.inner_r * s0),
+            Pos2::new(spec.center.x + spec.outer_r * c0, spec.center.y + spec.outer_r * s0),
+            Pos2::new(spec.center.x + spec.outer_r * c1, spec.center.y + spec.outer_r * s1),
+            Pos2::new(spec.center.x + spec.inner_r * c1, spec.center.y + spec.inner_r * s1),
         ];
-        painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(pts, spec.color, Stroke::NONE));
     }
 }
 
@@ -112,19 +102,32 @@ fn draw_credit_donut(ui: &mut egui::Ui, selected: f32, total: f32) {
     let inner_r = 40.0_f32;
 
     // Base track
-    draw_ring_arc(painter, center, inner_r, outer_r, 0.0, TAU, 72, TRACK_SLATE);
+    draw_ring_arc(
+        painter,
+        RingArcSpec {
+            center,
+            inner_r,
+            outer_r,
+            start_ang: 0.0,
+            sweep: TAU,
+            segments: 72,
+            color: TRACK_SLATE,
+        },
+    );
     // Progress arc starting from 12 o'clock clockwise
     let prog_segs = ((ratio * 72.0).ceil() as usize).max(1);
     if ratio > 0.0 {
         draw_ring_arc(
             painter,
-            center,
-            inner_r,
-            outer_r,
-            -FRAC_PI_2,
-            ratio * TAU,
-            prog_segs,
-            TEAL_ACCENT,
+            RingArcSpec {
+                center,
+                inner_r,
+                outer_r,
+                start_ang: -FRAC_PI_2,
+                sweep: ratio * TAU,
+                segments: prog_segs,
+                color: TEAL_ACCENT,
+            },
         );
     }
 
@@ -486,7 +489,7 @@ pub fn render_overview_view(
                                     continue;
                                 }
                                 let credits = selected_credits_by_group.get(&g).copied().unwrap_or(0.0);
-                                let (g_bg, g_fg) = group_badge_colors(g);
+                                let (g_bg, g_fg) = course_group_colors(g);
                                 ui.horizontal_wrapped(|ui| {
                                     m3_status_pill(ui, g.label(), g_bg, g_fg);
                                     let mut line = format!(

@@ -168,6 +168,19 @@ pub fn apply_ui_preferences(ctx: &egui::Context, compact_ui: bool, always_show_s
     ctx.set_style(style);
 }
 
+/// Shared semantic badge colors `(bg, fg)` for the 5 JLU course groups (+ fallback).
+pub fn course_group_colors(g: crate::models::CourseGroup) -> (Color32, Color32) {
+    use crate::models::CourseGroup;
+    match g {
+        CourseGroup::Required => (TN::PRIMARY_CONTAINER, TN::PRIMARY),
+        CourseGroup::Tongshi => (TN::TERTIARY_CONTAINER, TN::TERTIARY),
+        CourseGroup::NonTongshi => (TN::SURFACE_HIGHEST, TN::ON_SURFACE),
+        CourseGroup::Meiyu => (TN::SECONDARY_CONTAINER, TN::SECONDARY),
+        CourseGroup::Sizheng => (TN::WARNING_CONTAINER, TN::WARNING),
+        CourseGroup::Other => (TN::SURFACE_HIGH, TN::ON_SURFACE_MUTED),
+    }
+}
+
 fn candidate_cjk_font_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "windows")]

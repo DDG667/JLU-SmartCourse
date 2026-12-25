@@ -57,6 +57,8 @@ pub struct AppSettings {
     pub keepalive_enabled: bool,
     #[serde(default = "default_keepalive_interval_secs")]
     pub keepalive_interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub verify_ssl: bool,
 }
 
 impl Default for AppSettings {
@@ -75,6 +77,7 @@ impl Default for AppSettings {
             search_page_size: default_search_page_size(),
             keepalive_enabled: true,
             keepalive_interval_secs: default_keepalive_interval_secs(),
+            verify_ssl: true,
         }
     }
 }
@@ -108,6 +111,35 @@ impl AppStorage {
         }
     }
 
+    fn create_file(path: &Path, restricted: bool) -> Result<fs::File, String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if restricted {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = restricted;
+        opts.open(path).map_err(|e| format!("创建文件失败: {e}"))
+    }
+
+    fn write_file_restricted(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+        let mut file = Self::create_file(path, true)?;
+        file.write_all(bytes)
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+        file.sync_all().ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
     pub fn load_or_create_keystore(&self) -> Result<String, String> {
         if let Ok(content) = fs::read_to_string(&self.keystore_path) {
             let trimmed = content.trim();
@@ -116,16 +148,7 @@ impl AppStorage {
             }
         }
         let key_hex = generate_local_key_hex();
-        if let Some(parent) = self.keystore_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建密钥目录失败: {e}"))?;
-        }
-        fs::write(&self.keystore_path, key_hex.as_bytes())
-            .map_err(|e| format!("写入本地密钥失败: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.keystore_path, fs::Permissions::from_mode(0o600));
-        }
+        Self::write_file_restricted(&self.keystore_path, key_hex.as_bytes())?;
         Ok(key_hex)
     }
 
@@ -147,20 +170,52 @@ impl AppStorage {
         decrypt_local_secret(enc, &key_hex).unwrap_or_default()
     }
 
-    fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> Result<(), String> {
+    fn atomic_replace(tmp: &Path, path: &Path) -> Result<(), String> {
+        match fs::rename(tmp, path) {
+            Ok(()) => Ok(()),
+            #[cfg(windows)]
+            Err(_) if path.exists() => {
+                let bak = path.with_extension("json.bak");
+                let _ = fs::remove_file(&bak);
+                fs::rename(path, &bak).map_err(|e| {
+                    let _ = fs::remove_file(tmp);
+                    format!("备份旧文件失败: {e}")
+                })?;
+                match fs::rename(tmp, path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&bak);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let _ = fs::rename(&bak, path);
+                        let _ = fs::remove_file(tmp);
+                        Err(format!("替换文件失败: {e}"))
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(tmp);
+                Err(format!("替换文件失败: {e}"))
+            }
+        }
+    }
+
+    fn atomic_write_json<T: Serialize>(path: &Path, data: &T, restricted: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         }
         let json = serde_json::to_vec_pretty(data).map_err(|e| format!("序列化失败: {e}"))?;
         let tmp = path.with_extension("json.tmp");
-        let mut file = fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
+        let mut file = Self::create_file(&tmp, restricted)?;
         file.write_all(&json).map_err(|e| format!("写入失败: {e}"))?;
         file.sync_all().ok();
         drop(file);
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("替换文件失败: {e}")
-        })
+        #[cfg(unix)]
+        if restricted {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        Self::atomic_replace(&tmp, path)
     }
 
     fn sanitize(s: &str, fallback: &str) -> String {
@@ -186,7 +241,7 @@ impl AppStorage {
 
     pub fn save_queue(&self, student_id: &str, batch_id: &str, items: &[GrabItem]) -> Result<(), String> {
         let path = self.queue_path(student_id, batch_id);
-        Self::atomic_write_json(&path, &items)
+        Self::atomic_write_json(&path, &items, false)
     }
 
     pub fn load_settings(&self) -> AppSettings {
@@ -197,7 +252,7 @@ impl AppStorage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        Self::atomic_write_json(&self.settings_path, settings)
+        Self::atomic_write_json(&self.settings_path, settings, true)
     }
 
     pub fn export_logs(&self, content: &str) -> Result<PathBuf, String> {
@@ -262,6 +317,7 @@ mod tests {
         assert_eq!(legacy.search_page_size, 30);
         assert!(legacy.keepalive_enabled);
         assert_eq!(legacy.keepalive_interval_secs, 60);
+        assert!(legacy.verify_ssl);
 
         let modified = AppSettings {
             ui_scale: 1.25,
@@ -272,6 +328,7 @@ mod tests {
             search_page_size: 50,
             keepalive_enabled: false,
             keepalive_interval_secs: 120,
+            verify_ssl: false,
             ..legacy
         };
         let encoded = serde_json::to_string(&modified).unwrap();
@@ -284,5 +341,6 @@ mod tests {
         assert_eq!(decoded.search_page_size, 50);
         assert!(!decoded.keepalive_enabled);
         assert_eq!(decoded.keepalive_interval_secs, 120);
+        assert!(!decoded.verify_ssl);
     }
 }

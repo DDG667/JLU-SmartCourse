@@ -118,10 +118,57 @@ pub fn parse_course_rows(rows: &[Value], default_type: &str) -> Vec<Course> {
     out
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CourseQuery<'a> {
+    pub teaching_class_type: &'a str,
+    pub page: usize,
+    pub page_size: usize,
+    pub keyword: &'a str,
+    pub campus: &'a str,
+    pub only_available: bool,
+    pub only_no_conflict: bool,
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    }
+}
+
+fn sanitize_token(raw: &str) -> Result<String, String> {
+    let no_crlf: String = raw.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+    let mut s = strip_matching_quotes(&no_crlf);
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ") {
+        s = strip_matching_quotes(&s[7..]);
+    }
+    if s.is_empty() {
+        return Err("Token 不能为空".to_string());
+    }
+    HeaderValue::from_str(s).map_err(|_| "Token 包含非法 HTTP 头字符".to_string())?;
+    Ok(s.to_string())
+}
+
+fn sanitize_header_line(raw: &str) -> Result<String, String> {
+    let s: String = raw.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+    let trimmed = s.trim().to_string();
+    if !trimmed.is_empty() {
+        HeaderValue::from_str(&trimmed).map_err(|_| "Cookie 包含非法 HTTP 头字符".to_string())?;
+    }
+    Ok(trimmed)
+}
+
 fn parse_server_time_ms(val: &Value) -> Option<f64> {
     match val {
         Value::Number(n) => {
             let num = n.as_f64()?;
+            if !num.is_finite() {
+                return None;
+            }
             Some(if num > 1e12 { num } else { num * 1000.0 })
         }
         Value::String(s) => {
@@ -129,8 +176,11 @@ fn parse_server_time_ms(val: &Value) -> Option<f64> {
             if t.is_empty() {
                 return None;
             }
-            if t.chars().all(|c| c.is_ascii_digit()) {
+            if t.chars().all(|c| c.is_ascii_digit() || c == '.') && t.matches('.').count() <= 1 {
                 let num = t.parse::<f64>().ok()?;
+                if !num.is_finite() {
+                    return None;
+                }
                 return Some(if num > 1e12 { num } else { num * 1000.0 });
             }
             for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"] {
@@ -164,16 +214,7 @@ pub trait CourseApiClient: Send + Sync {
     async fn login_with_token(&self, token: &str, cookie: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String>;
     async fn set_batch(&self, batch: &BatchInfo) -> Result<BatchInfo, String>;
     async fn sync_server_time(&self) -> Result<f64, String>;
-    async fn search_courses(
-        &self,
-        teaching_class_type: &str,
-        page: usize,
-        page_size: usize,
-        keyword: &str,
-        campus: &str,
-        only_available: bool,
-        only_no_conflict: bool,
-    ) -> Result<(Vec<Course>, usize), String>;
+    async fn search_courses(&self, query: &CourseQuery<'_>) -> Result<(Vec<Course>, usize), String>;
     async fn get_selected_courses(&self) -> Result<Vec<Course>, String>;
     async fn get_server_favorites(&self) -> Result<Vec<Course>, String>;
     async fn add_server_favorite(&self, course: &Course) -> Result<(bool, String), String>;
@@ -240,9 +281,6 @@ impl JluApiClient {
     async fn build_headers(&self, referer: Option<String>, include_batch: bool) -> HeaderMap {
         let st = self.state.read().await;
         let mut h = HeaderMap::new();
-        if let Ok(v) = HeaderValue::from_static("application/json, text/plain, */*").to_str() {
-            let _ = v;
-        }
         h.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
         h.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_UA));
         if let Ok(ov) = HeaderValue::from_str(&self.base_url) {
@@ -434,17 +472,12 @@ impl CourseApiClient for JluApiClient {
     }
 
     async fn login_with_token(&self, token: &str, cookie: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> {
-        let mut cleaned = token.trim().to_string();
-        if cleaned.to_lowercase().starts_with("bearer ") {
-            cleaned = cleaned[7..].trim().to_string();
-        }
-        if cleaned.is_empty() {
-            return Err("Token 不能为空".to_string());
-        }
+        let cleaned = sanitize_token(token)?;
+        let cleaned_cookie = sanitize_header_line(cookie)?;
         {
             let mut st = self.state.write().await;
             st.token = cleaned;
-            st.custom_cookie = cookie.trim().to_string();
+            st.custom_cookie = cleaned_cookie;
         }
         let _ = self.ensure_profile_metadata().await;
 
@@ -579,29 +612,20 @@ impl CourseApiClient for JluApiClient {
         Ok(server_ms - (t0 + t1) / 2.0)
     }
 
-    async fn search_courses(
-        &self,
-        teaching_class_type: &str,
-        page: usize,
-        page_size: usize,
-        keyword: &str,
-        campus: &str,
-        only_available: bool,
-        only_no_conflict: bool,
-    ) -> Result<(Vec<Course>, usize), String> {
+    async fn search_courses(&self, query: &CourseQuery<'_>) -> Result<(Vec<Course>, usize), String> {
         let mut payload = json!({
-            "teachingClassType": teaching_class_type,
-            "pageNumber": page,
-            "pageSize": page_size,
+            "teachingClassType": query.teaching_class_type,
+            "pageNumber": query.page,
+            "pageSize": query.page_size,
             "orderBy": ""
         });
         if let Some(obj) = payload.as_object_mut() {
-            if !keyword.trim().is_empty() {
-                obj.insert("KEY".into(), Value::String(keyword.trim().to_string()));
+            if !query.keyword.trim().is_empty() {
+                obj.insert("KEY".into(), Value::String(query.keyword.trim().to_string()));
             }
-            if teaching_class_type != "ALLKC" {
-                let eff_campus = if !campus.trim().is_empty() {
-                    campus.trim().to_string()
+            if query.teaching_class_type != "ALLKC" {
+                let eff_campus = if !query.campus.trim().is_empty() {
+                    query.campus.trim().to_string()
                 } else {
                     self.state.read().await.campus_code.clone()
                 };
@@ -609,10 +633,10 @@ impl CourseApiClient for JluApiClient {
                     obj.insert("campus".into(), Value::String(eff_campus));
                 }
             }
-            if only_available {
+            if query.only_available {
                 obj.insert("SFYM".into(), Value::String("0".into()));
             }
-            if only_no_conflict {
+            if query.only_no_conflict {
                 obj.insert("SFCT".into(), Value::String("0".into()));
             }
         }
@@ -665,7 +689,7 @@ impl CourseApiClient for JluApiClient {
             .and_then(|x| x.as_u64())
             .map(|n| n as usize)
             .unwrap_or(rows.len());
-        Ok((parse_course_rows(rows, teaching_class_type), total))
+        Ok((parse_course_rows(rows, query.teaching_class_type), total))
     }
 
     async fn get_selected_courses(&self) -> Result<Vec<Course>, String> {
@@ -783,8 +807,10 @@ impl CourseApiClient for JluApiClient {
     }
 
     async fn select_course_once(&self, course: &Course, channel: GrabChannel, confirm: bool) -> AttemptResult {
-        let use_fav = matches!(channel, GrabChannel::Favorite)
-            || (matches!(channel, GrabChannel::Auto) && course.is_favorited);
+        // 301 confirmations require `/elective/clazz/add` with `isConfirm=1`.
+        let use_fav = !confirm
+            && (matches!(channel, GrabChannel::Favorite)
+                || (matches!(channel, GrabChannel::Auto) && course.is_favorited));
         let url = if use_fav {
             format!("{}/xsxk/sc/clazz/addxk", self.base_url)
         } else {
@@ -899,18 +925,25 @@ impl CourseApiClient for JluApiClient {
                 continue;
             }
             let key = (ctype.clone(), kw.clone());
-            let list = if let Some(cached) = cache.get(&key) {
-                cached
-            } else {
+            if !cache.contains_key(&key) {
+                let q = CourseQuery {
+                    teaching_class_type: &ctype,
+                    page: 1,
+                    page_size: 50,
+                    keyword: &kw,
+                    ..Default::default()
+                };
                 let found = self
-                    .search_courses(&ctype, 1, 50, &kw, "", false, false)
+                    .search_courses(&q)
                     .await
                     .map(|(cs, _)| cs)
                     .unwrap_or_default();
                 cache.insert(key.clone(), found);
-                cache.get(&key).unwrap()
-            };
-            if let Some(hit) = list.iter().find(|x| x.course_id == c.course_id) {
+            }
+            if let Some(hit) = cache
+                .get(&key)
+                .and_then(|list| list.iter().find(|x| x.course_id == c.course_id))
+            {
                 out.insert(c.course_id.clone(), hit.clone());
             }
         }
@@ -956,8 +989,13 @@ impl CourseApiClient for JluApiClient {
         else {
             return true;
         };
-        if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        if matches!(status, 401 | 403) {
             return false;
+        }
+        if !resp.status().is_success() {
+            // Treat transient 5xx / gateway errors as alive to avoid false logout banners.
+            return true;
         }
         let text = resp.text().await.unwrap_or_default();
         if text.trim_start().starts_with('<') {
@@ -965,7 +1003,7 @@ impl CourseApiClient for JluApiClient {
         }
         match serde_json::from_str::<Value>(&text) {
             Ok(v) => !matches!(Self::code_of(&v), 401..=403),
-            Err(_) => false,
+            Err(_) => true,
         }
     }
 }
@@ -1078,7 +1116,14 @@ mod tests {
         assert_eq!(batches.len(), 1);
 
         client.set_batch(&batches[0]).await.unwrap();
-        let (courses, total) = client.search_courses("XGKC", 1, 30, "课程", "", false, false).await.unwrap();
+        let q = CourseQuery {
+            teaching_class_type: "XGKC",
+            page: 1,
+            page_size: 30,
+            keyword: "课程",
+            ..Default::default()
+        };
+        let (courses, total) = client.search_courses(&q).await.unwrap();
         assert_eq!(total, 2);
         assert_eq!(courses.len(), 2);
         assert_eq!(courses[0].course_id, "J1");
@@ -1088,7 +1133,21 @@ mod tests {
         assert!(r1.body.contains("直选成功"));
         let r2 = client.select_course_once(&courses[1], GrabChannel::Favorite, false).await;
         assert!(r2.body.contains("收藏通道成功"));
+        // 301 confirm must route to /elective/clazz/add even for favorited courses.
+        let mut fav_course = courses[1].clone();
+        fav_course.is_favorited = true;
+        let r3 = client.select_course_once(&fav_course, GrabChannel::Favorite, true).await;
+        assert!(r3.body.contains("直选成功"));
         let _offset = client.sync_server_time().await.unwrap();
+    }
+
+    #[test]
+    fn test_token_sanitization_and_decimal_time() {
+        assert_eq!(sanitize_token("  Bearer \"tok\r\n123\"  ").unwrap(), "tok123");
+        assert_eq!(sanitize_token("'abc'").unwrap(), "abc");
+        assert!(sanitize_token("   ").is_err());
+        assert_eq!(sanitize_header_line("sid=1\r\n; a=2").unwrap(), "sid=1; a=2");
+        assert!(parse_server_time_ms(&json!("1735123456.789")).is_some());
     }
 
     #[test]

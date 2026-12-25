@@ -41,16 +41,23 @@ pub enum SettingsAction {
     ResetDefaults,
 }
 
+pub struct SettingsContext<'a> {
+    pub data_dir: &'a Path,
+    pub loaded_font: Option<&'a str>,
+    pub is_grab_running: bool,
+}
+
 pub fn render_settings_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     st: &mut SettingsViewState,
     settings: &mut AppSettings,
     grab_cfg: &mut GrabConfig,
-    data_dir: &Path,
-    loaded_font: Option<&str>,
-    is_grab_running: bool,
+    meta: SettingsContext<'_>,
 ) -> SettingsAction {
+    let data_dir = meta.data_dir;
+    let loaded_font = meta.loaded_font;
+    let is_grab_running = meta.is_grab_running;
     let mut action = SettingsAction::None;
     let panel_w = ui.available_width();
 
@@ -183,6 +190,18 @@ pub fn render_settings_view(
                         &mut settings.always_show_scrollbar,
                         "常驻显示滚动条（关闭则悬浮自动隐藏）",
                     )
+                    .changed()
+                        && matches!(action, SettingsAction::None)
+                    {
+                        action = SettingsAction::Changed;
+                    }
+                    ui.add_space(6.0);
+                    if m3_switch(
+                        ui,
+                        &mut settings.verify_ssl,
+                        "校验 HTTPS 证书（严格 TLS，推荐开启）",
+                    )
+                    .on_hover_text("默认开启以防止校园网中间人攻击；仅当校内代理/自签名证书导致无法连接时再临时关闭（重登生效）。")
                     .changed()
                         && matches!(action, SettingsAction::None)
                     {
