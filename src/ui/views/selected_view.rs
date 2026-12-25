@@ -19,8 +19,12 @@ pub fn render_selected_view(
     ctx: &egui::Context,
     courses: &[Course],
     pending_drop: &mut Option<Course>,
+    disable_drop: bool,
 ) -> SelectedAction {
     let mut action = SelectedAction::None;
+    if disable_drop {
+        *pending_drop = None;
+    }
     let total_credits: f32 = courses.iter().map(|c| c.credits).sum();
     let panel_w = ui.available_width();
 
@@ -34,6 +38,9 @@ pub fn render_selected_view(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if m3_filled_button(ui, "刷新已选课程").clicked() {
                 action = SelectedAction::Refresh;
+            }
+            if disable_drop {
+                m3_status_pill(ui, "防退课锁已开启", TN::WARNING_CONTAINER, TN::WARNING);
             }
             m3_status_pill(
                 ui,
@@ -116,9 +123,14 @@ pub fn render_selected_view(
                                 Vec2::new(right_w, row_h),
                                 Layout::right_to_left(Align::Center),
                                 |ui| {
-                                    if m3_danger_button(ui, "退选").clicked() {
-                                        *pending_drop = Some(c.clone());
-                                    }
+                                    ui.add_enabled_ui(!disable_drop, |ui| {
+                                        let resp = m3_danger_button(ui, "退选");
+                                        if disable_drop {
+                                            resp.on_disabled_hover_text("已在系统设置中开启「禁用退课操作」只读防误退锁。");
+                                        } else if resp.clicked() {
+                                            *pending_drop = Some(c.clone());
+                                        }
+                                    });
                                 },
                             );
                         });

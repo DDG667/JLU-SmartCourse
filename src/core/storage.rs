@@ -59,6 +59,8 @@ pub struct AppSettings {
     pub keepalive_interval_secs: u64,
     #[serde(default = "default_true")]
     pub verify_ssl: bool,
+    #[serde(default)]
+    pub disable_drop_course: bool,
 }
 
 impl Default for AppSettings {
@@ -78,6 +80,7 @@ impl Default for AppSettings {
             keepalive_enabled: true,
             keepalive_interval_secs: default_keepalive_interval_secs(),
             verify_ssl: true,
+            disable_drop_course: false,
         }
     }
 }
@@ -318,6 +321,17 @@ mod tests {
         assert!(legacy.keepalive_enabled);
         assert_eq!(legacy.keepalive_interval_secs, 60);
         assert!(legacy.verify_ssl);
+        assert!(!legacy.disable_drop_course);
+        assert_eq!(legacy.grab_config.max_concurrency, 2);
+        assert_eq!(legacy.grab_config.lanes_per_course, 1);
+        assert_eq!(legacy.grab_config.rush_interval_min_ms, 250);
+        assert_eq!(legacy.grab_config.rush_interval_max_ms, 500);
+        assert_eq!(legacy.grab_config.scavenge_interval_min_ms, 800);
+        assert_eq!(legacy.grab_config.scavenge_interval_max_ms, 1500);
+        assert!(!legacy.grab_config.auto_confirm_301);
+        assert!(!legacy.grab_config.auto_promote_direct_to_favorite);
+        assert!(!legacy.grab_config.auto_unfavorite_enrolled_for_slot);
+        assert!(legacy.grab_config.favorite_limit.is_none());
 
         let modified = AppSettings {
             ui_scale: 1.25,
@@ -329,6 +343,7 @@ mod tests {
             keepalive_enabled: false,
             keepalive_interval_secs: 120,
             verify_ssl: false,
+            disable_drop_course: true,
             ..legacy
         };
         let encoded = serde_json::to_string(&modified).unwrap();
@@ -342,5 +357,6 @@ mod tests {
         assert!(!decoded.keepalive_enabled);
         assert_eq!(decoded.keepalive_interval_secs, 120);
         assert!(!decoded.verify_ssl);
+        assert!(decoded.disable_drop_course);
     }
 }

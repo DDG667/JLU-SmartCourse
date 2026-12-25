@@ -14,6 +14,7 @@ use crate::core::api_client::{CourseApiClient, CourseQuery, JluApiClient, DEFAUL
 use crate::core::conflict_engine::detect_pair_conflict;
 use crate::core::grab_engine::{ConcurrentGrabEngine, GrabEvent, GrabHandle};
 use crate::core::mock_client::MockCourseApiClient;
+use crate::core::response_classifier::is_html_or_session_error;
 use crate::core::storage::{AppSettings, AppStorage};
 use crate::models::{BatchInfo, Course, GrabChannel, GrabItem, GrabMode, StudentInfo};
 use crate::ui::components::{
@@ -116,6 +117,7 @@ pub struct SmartCourseApp {
     pending_drop: Option<Course>,
     pending_queue_confirm: Option<PendingQueueConfirm>,
     confirm_switch_account: bool,
+    session_expired_modal: Option<String>,
     snackbar: Option<Snackbar>,
 
     last_keepalive: Instant,
@@ -199,6 +201,7 @@ impl SmartCourseApp {
             pending_drop: None,
             pending_queue_confirm: None,
             confirm_switch_account: false,
+            session_expired_modal: None,
             snackbar: None,
             last_keepalive: Instant::now(),
         };
@@ -405,6 +408,7 @@ impl SmartCourseApp {
         self.timetable_state.active_cell = None;
         self.pending_drop = None;
         self.pending_queue_confirm = None;
+        self.session_expired_modal = None;
         self.solver_state.open = false;
         self.login_state.captcha.clear();
         self.login_state.token.clear();
@@ -490,7 +494,11 @@ impl SmartCourseApp {
         });
     }
 
-    fn spawn_drop(&self, course: Course) {
+    fn spawn_drop(&mut self, course: Course) {
+        if self.settings.disable_drop_course {
+            self.notify("已开启「禁用退课操作」防误退锁，已拦截本次退课请求。", TN::WARNING);
+            return;
+        }
         let Some(client) = self.active_client.clone() else { return };
         let tx = self.tx.clone();
         let name = course.display_name();
@@ -584,6 +592,9 @@ impl SmartCourseApp {
                     self.load_batch_data();
                 }
                 AppEvent::BatchReady(Err(e)) => {
+                    if is_html_or_session_error(&e) {
+                        self.session_expired_modal = Some(e.clone());
+                    }
                     self.notify(format!("进入选课批次失败：{e}"), TN::ERROR);
                 }
                 AppEvent::ClockSynced(Ok(offset)) => {
@@ -737,6 +748,11 @@ impl SmartCourseApp {
                         self.grab_state.push_log(
                             "⚠ 心跳保活检测到登录态可能已失效，请尽快重新登录！",
                         );
+                        if self.session_expired_modal.is_none() {
+                            self.session_expired_modal = Some(
+                                "心跳保活检测到登录态可能已失效，请重新登录或导入最新 Token。".into(),
+                            );
+                        }
                     }
                 }
                 AppEvent::Grab(gev) => match gev {
@@ -760,6 +776,9 @@ impl SmartCourseApp {
                     }
                     GrabEvent::SessionExpired => {
                         self.notify_duration("登录态已失效，已停止所有抢课任务！", TN::ERROR, 15);
+                        self.session_expired_modal = Some(
+                            "抢课或核验接口检测到登录态已失效（或返回 HTML/网关拦截页），已立即停止全部任务。请重新登录或导入最新 Token。".into(),
+                        );
                     }
                     GrabEvent::Finished(_) => {
                         self.grab_state.running = false;
@@ -1111,7 +1130,13 @@ impl SmartCourseApp {
                     }
                 }
                 NavPage::Selected => {
-                    match render_selected_view(ui, ctx, &self.selected_courses, &mut self.pending_drop) {
+                    match render_selected_view(
+                        ui,
+                        ctx,
+                        &self.selected_courses,
+                        &mut self.pending_drop,
+                        self.settings.disable_drop_course,
+                    ) {
                         SelectedAction::None => {}
                         SelectedAction::Refresh => self.spawn_refresh_selected(),
                         SelectedAction::Drop(c) => self.spawn_drop(*c),
@@ -1138,6 +1163,9 @@ impl SmartCourseApp {
                                 self.settings.keepalive_interval_secs.clamp(30, 300);
                             self.search_state.page_size = self.settings.search_page_size;
                             self.login_state.verify_ssl = self.settings.verify_ssl;
+                            if self.settings.disable_drop_course {
+                                self.pending_drop = None;
+                            }
                             if self.active_client.is_none() {
                                 self.live_client = Arc::new(JluApiClient::new(
                                     DEFAULT_BASE_URL,
@@ -1185,6 +1213,7 @@ impl SmartCourseApp {
                             self.settings.keepalive_enabled = defaults.keepalive_enabled;
                             self.settings.keepalive_interval_secs = defaults.keepalive_interval_secs;
                             self.settings.verify_ssl = defaults.verify_ssl;
+                            self.settings.disable_drop_course = defaults.disable_drop_course;
                             self.login_state.verify_ssl = defaults.verify_ssl;
                             self.settings.grab_config = defaults.grab_config;
                             if self.active_client.is_none() {
@@ -1305,6 +1334,23 @@ impl eframe::App for SmartCourseApp {
                     });
             }
             Screen::Main => self.render_main_shell(ctx),
+        }
+
+        if let Some(reason) = self.session_expired_modal.clone() {
+            if let Some(confirmed) = m3_confirm_dialog(
+                ctx,
+                "modal_session_expired",
+                "登录态已失效",
+                &format!("{reason}\n\n是否立即返回登录页重新登录或导入最新 Token？"),
+                None,
+                "重新登录 / 导入 Token",
+            ) {
+                if confirmed {
+                    self.reset_session_state();
+                } else {
+                    self.session_expired_modal = None;
+                }
+            }
         }
 
         // Smooth repainting for clock / countdown / live grab engine

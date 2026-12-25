@@ -8,8 +8,33 @@ use crate::models::{AttemptResult, GrabMode};
 
 static HTML_TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
 static WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").unwrap());
+static SENSITIVE_BEARER_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\bbearer\s+[a-z0-9\-._~+/=]{6,}").unwrap());
+static SENSITIVE_KV_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?i)("?(?:authorization|token|secretval|secret_val|password)"?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#).unwrap()
+});
 
 const CAPACITY_FULL: &[&str] = &["课容量已满", "容量已满", "人数已满", "已满员"];
+const NEGATIVE_SUCCESS_HINTS: &[&str] = &[
+    "失败",
+    "未成功",
+    "不成功",
+    "未选课成功",
+    "选课失败",
+    "错误",
+    "异常",
+    "无效",
+    "拒绝",
+    "不可选",
+    "未在选课结果中",
+    "不在选课结果中",
+];
+const QUEUED_EDGE_HINTS: &[&str] = &[
+    "已进入选课队列",
+    "已加入选课队列",
+    "进入选课队列",
+    "已提交选课队列",
+];
 const RATE_LIMIT: &[&str] = &["请求过于频繁", "操作频繁", "稍后再试", "访问频繁"];
 const SECRET_INVALID: &[&str] = &["参数校验不通过", "secretVal", "秘钥无效", "签名错误", "签名无效"];
 const TEMP_UNAVAILABLE: &[&str] = &[
@@ -90,11 +115,20 @@ pub struct Classification {
     pub reason: String,
     pub is_unknown: bool,
     pub is_queued_async: bool,
+    pub force_verify: bool,
     pub retry_after_sec: Option<f64>,
 }
 
 fn contains_any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| text.contains(p))
+}
+
+/// Redact tokens, authorization headers, secretVal, and passwords from logs/error text.
+pub fn redact_sensitive(text: &str) -> String {
+    let step1 = SENSITIVE_BEARER_RE.replace_all(text, "Bearer [REDACTED]");
+    SENSITIVE_KV_RE
+        .replace_all(&step1, "${1}[REDACTED]")
+        .into_owned()
 }
 
 fn is_token_expired(msg: &str) -> bool {
@@ -113,17 +147,26 @@ pub fn is_session_expired_msg(msg: &str) -> bool {
     contains_any(msg, SESSION_EXPIRED) || is_token_expired(msg)
 }
 
+/// Shared check for HTML gateway/login responses or session-expired errors.
+pub fn is_html_or_session_error(err: &str) -> bool {
+    is_session_expired_msg(err)
+        || err.contains("SESSION_EXPIRED")
+        || err.contains("服务器返回 HTML 页面")
+        || err.contains("登录态已过期")
+        || err.contains("登录态已失效")
+}
+
 fn summarize(text: &str) -> String {
     if text.trim().is_empty() {
         return "空响应".to_string();
     }
     let no_tags = HTML_TAG_RE.replace_all(text, " ");
     let clean = WS_RE.replace_all(&no_tags, " ");
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
+    let redacted = redact_sensitive(clean.trim());
+    if redacted.is_empty() {
         return "无法识别的服务器响应".to_string();
     }
-    let mut chars = trimmed.chars();
+    let mut chars = redacted.chars();
     let head: String = chars.by_ref().take(120).collect();
     if chars.next().is_some() {
         format!("{head}…")
@@ -134,11 +177,17 @@ fn summarize(text: &str) -> String {
 
 pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classification {
     if let Some(ref err) = attempt.error {
+        let decision = if err.contains("缺少 teaching_class_type") {
+            ResponseDecision::TerminalFailure
+        } else {
+            ResponseDecision::Retry
+        };
         return Classification {
-            decision: ResponseDecision::Retry,
-            reason: err.clone(),
+            decision,
+            reason: redact_sensitive(err),
             is_unknown: false,
             is_queued_async: false,
+            force_verify: false,
             retry_after_sec: None,
         };
     }
@@ -163,27 +212,54 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
         return Classification {
             decision: ResponseDecision::SessionExpired,
             reason: if msg.is_empty() {
-                format!("登录态失效 ({})", code.map(|c| c.to_string()).or_else(|| status.map(|s| s.to_string())).unwrap_or_default())
+                format!(
+                    "登录态失效 ({})",
+                    code.map(|c| c.to_string())
+                        .or_else(|| status.map(|s| s.to_string()))
+                        .unwrap_or_default()
+                )
             } else {
-                msg.to_string()
+                redact_sensitive(msg)
             },
             is_unknown: false,
             is_queued_async: false,
+            force_verify: false,
+            retry_after_sec: None,
+        };
+    }
+
+    // Check HTTP 404 before HTML sniffing so 404 error pages trigger channel-level error handling.
+    if status == Some(404) {
+        let reason = if !msg.trim().is_empty() {
+            format!("选课接口不存在 (HTTP 404): {}", redact_sensitive(msg))
+        } else {
+            "选课接口不存在 (HTTP 404)".to_string()
+        };
+        return Classification {
+            decision: ResponseDecision::TerminalFailure,
+            reason,
+            is_unknown: false,
+            is_queued_async: false,
+            force_verify: false,
             retry_after_sec: None,
         };
     }
 
     if parsed.is_none() && body.trim_start().starts_with('<') {
         let lower = body.to_lowercase();
-        if lower.contains("login") || lower.contains("xsxkapp") || body.contains("登录") {
-            return Classification {
-                decision: ResponseDecision::SessionExpired,
-                reason: "返回登录页，登录态已失效".to_string(),
-                is_unknown: false,
-                is_queued_async: false,
-                retry_after_sec: None,
-            };
-        }
+        let reason = if lower.contains("login") || lower.contains("xsxkapp") || body.contains("登录") {
+            "返回登录页，登录态已失效".to_string()
+        } else {
+            "服务器返回 HTML 页面（可能登录失效或触发网关/WAF 拦截）".to_string()
+        };
+        return Classification {
+            decision: ResponseDecision::SessionExpired,
+            reason,
+            is_unknown: false,
+            is_queued_async: false,
+            force_verify: false,
+            retry_after_sec: None,
+        };
     }
 
     let cap_src = if parsed.is_some() { msg } else { body };
@@ -197,25 +273,36 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
             reason: if msg.is_empty() {
                 "课容量已满".to_string()
             } else {
-                msg.to_string()
+                redact_sensitive(msg)
             },
             is_unknown: false,
             is_queued_async: false,
+            force_verify: false,
             retry_after_sec: None,
         };
     }
 
     if parsed.is_some() {
-        if msg.contains("已在选课结果中") {
+        if matches!(code, Some(200 | 500))
+            && msg.contains("已在选课结果中")
+            && !contains_any(msg, NEGATIVE_SUCCESS_HINTS)
+        {
             return Classification {
                 decision: ResponseDecision::Success,
-                reason: msg.to_string(),
+                reason: redact_sensitive(msg),
                 is_unknown: false,
                 is_queued_async: false,
+                force_verify: false,
                 retry_after_sec: None,
             };
         }
-        if code == Some(200) || msg.contains("选课成功") {
+        if code == Some(200)
+            && !contains_any(msg, NEGATIVE_SUCCESS_HINTS)
+            && !is_session_expired_msg(msg)
+            && !contains_any(msg, SECRET_INVALID)
+            && !contains_any(msg, RATE_LIMIT)
+            && !contains_any(msg, PERMANENT_FAIL)
+        {
             let queued = if msg.contains("队列")
                 || msg.contains("请稍后")
                 || msg.contains("请稍候")
@@ -231,10 +318,26 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
                 reason: if msg.is_empty() {
                     "已进入选课队列/选课成功".to_string()
                 } else {
-                    msg.to_string()
+                    redact_sensitive(msg)
                 },
                 is_unknown: false,
                 is_queued_async: queued,
+                force_verify: false,
+                retry_after_sec: None,
+            };
+        }
+        if code != Some(200)
+            && contains_any(msg, QUEUED_EDGE_HINTS)
+            && !contains_any(msg, NEGATIVE_SUCCESS_HINTS)
+            && !contains_any(msg, PERMANENT_FAIL)
+            && !is_session_expired_msg(msg)
+        {
+            return Classification {
+                decision: ResponseDecision::Success,
+                reason: redact_sensitive(msg),
+                is_unknown: false,
+                is_queued_async: true,
+                force_verify: true,
                 retry_after_sec: None,
             };
         }
@@ -242,57 +345,63 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
             return Classification {
                 decision: ResponseDecision::NeedConfirm,
                 reason: if msg.is_empty() {
-                    "需要二次确认 (301)".to_string()
+                    "需要二次确认 (301，仅在直选通道执行)".to_string()
                 } else {
-                    msg.to_string()
+                    redact_sensitive(msg)
                 },
                 is_unknown: false,
                 is_queued_async: false,
+                force_verify: false,
                 retry_after_sec: None,
             };
         }
         if is_session_expired_msg(msg) {
             return Classification {
                 decision: ResponseDecision::SessionExpired,
-                reason: msg.to_string(),
+                reason: redact_sensitive(msg),
                 is_unknown: false,
                 is_queued_async: false,
+                force_verify: false,
                 retry_after_sec: None,
             };
         }
         if contains_any(msg, SECRET_INVALID) {
             return Classification {
                 decision: ResponseDecision::NeedSecretRefresh,
-                reason: msg.to_string(),
+                reason: redact_sensitive(msg),
                 is_unknown: false,
                 is_queued_async: false,
+                force_verify: false,
                 retry_after_sec: None,
             };
         }
         if contains_any(msg, RATE_LIMIT) {
             return Classification {
                 decision: ResponseDecision::RateLimited,
-                reason: msg.to_string(),
+                reason: redact_sensitive(msg),
                 is_unknown: false,
                 is_queued_async: false,
+                force_verify: false,
                 retry_after_sec: attempt.retry_after_sec,
             };
         }
         if contains_any(msg, TEMP_UNAVAILABLE) {
             return Classification {
                 decision: ResponseDecision::Retry,
-                reason: msg.to_string(),
+                reason: redact_sensitive(msg),
                 is_unknown: false,
                 is_queued_async: false,
+                force_verify: false,
                 retry_after_sec: None,
             };
         }
         if contains_any(msg, PERMANENT_FAIL) {
             return Classification {
                 decision: ResponseDecision::TerminalFailure,
-                reason: msg.to_string(),
+                reason: redact_sensitive(msg),
                 is_unknown: false,
                 is_queued_async: false,
+                force_verify: false,
                 retry_after_sec: None,
             };
         }
@@ -304,6 +413,7 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
             reason: "请求受限 (429)".to_string(),
             is_unknown: false,
             is_queued_async: false,
+            force_verify: false,
             retry_after_sec: attempt.retry_after_sec,
         };
     }
@@ -313,6 +423,7 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
             reason: "请求超时 (408)".to_string(),
             is_unknown: false,
             is_queued_async: false,
+            force_verify: false,
             retry_after_sec: None,
         };
     }
@@ -323,6 +434,7 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
                 reason: format!("服务器暂时不可用 ({s})"),
                 is_unknown: false,
                 is_queued_async: false,
+                force_verify: false,
                 retry_after_sec: None,
             };
         }
@@ -333,6 +445,7 @@ pub fn classify_attempt(attempt: &AttemptResult, mode: GrabMode) -> Classificati
         reason: summarize(if parsed.is_some() { msg } else { body }),
         is_unknown: true,
         is_queued_async: false,
+        force_verify: false,
         retry_after_sec: None,
     }
 }
@@ -392,5 +505,77 @@ mod tests {
         assert_eq!(classify_attempt(&mk(500, "Invalid token"), GrabMode::Rush).decision, ResponseDecision::SessionExpired);
         assert!(is_session_expired_msg("Token已失效"));
         assert!(!is_session_expired_msg("课容量已满"));
+    }
+
+    #[test]
+    fn test_hardened_success_and_html_classification() {
+        assert_ne!(
+            classify_attempt(&mk(500, "未选课成功"), GrabMode::Rush).decision,
+            ResponseDecision::Success
+        );
+        assert_ne!(
+            classify_attempt(&mk(400, "选课成功但参数异常"), GrabMode::Rush).decision,
+            ResponseDecision::Success
+        );
+        assert_ne!(
+            classify_attempt(&mk(200, "未选课成功"), GrabMode::Rush).decision,
+            ResponseDecision::Success
+        );
+        assert_eq!(
+            classify_attempt(&mk(500, "该课程已在选课结果中"), GrabMode::Rush).decision,
+            ResponseDecision::Success
+        );
+        assert_ne!(
+            classify_attempt(&mk(500, "该课程未在选课结果中"), GrabMode::Rush).decision,
+            ResponseDecision::Success
+        );
+        assert_ne!(
+            classify_attempt(&mk(400, "该课程已在选课结果中"), GrabMode::Rush).decision,
+            ResponseDecision::Success
+        );
+
+        let q200 = classify_attempt(&mk(200, "已进入选课队列"), GrabMode::Rush);
+        assert_eq!(q200.decision, ResponseDecision::Success);
+        assert!(q200.is_queued_async);
+        assert!(!q200.force_verify);
+
+        let q500 = classify_attempt(&mk(500, "已进入选课队列"), GrabMode::Rush);
+        assert_eq!(q500.decision, ResponseDecision::Success);
+        assert!(q500.is_queued_async);
+        assert!(q500.force_verify);
+
+        let waf_html = AttemptResult {
+            status_code: Some(200),
+            body: "<!DOCTYPE html><html><body>WAF blocked</body></html>".into(),
+            error: None,
+            retry_after_sec: None,
+        };
+        assert_eq!(classify_attempt(&waf_html, GrabMode::Rush).decision, ResponseDecision::SessionExpired);
+
+        let r404_html = AttemptResult {
+            status_code: Some(404),
+            body: "<html><body>404 Not Found</body></html>".into(),
+            error: None,
+            retry_after_sec: None,
+        };
+        let c404 = classify_attempt(&r404_html, GrabMode::Rush);
+        assert_eq!(c404.decision, ResponseDecision::TerminalFailure);
+        assert!(c404.reason.contains("404"));
+
+        let missing_type = AttemptResult {
+            status_code: None,
+            body: String::new(),
+            error: Some("缺少 teaching_class_type，拒绝提交直选请求".into()),
+            retry_after_sec: None,
+        };
+        assert_eq!(classify_attempt(&missing_type, GrabMode::Rush).decision, ResponseDecision::TerminalFailure);
+
+        let redacted = redact_sensitive("Bearer abcdefgh12345 secretVal=topsecret123 token=xyz");
+        assert!(!redacted.contains("abcdefgh12345"));
+        assert!(!redacted.contains("topsecret123"));
+        assert!(!redacted.contains("=xyz"));
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(is_html_or_session_error("SESSION_EXPIRED: please relogin"));
+        assert!(is_html_or_session_error("读取失败：服务器返回 HTML 页面（可能登录失效）"));
     }
 }

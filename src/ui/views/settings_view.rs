@@ -207,6 +207,18 @@ pub fn render_settings_view(
                     {
                         action = SettingsAction::Changed;
                     }
+                    ui.add_space(6.0);
+                    if m3_switch(
+                        ui,
+                        &mut settings.disable_drop_course,
+                        "禁用退课操作（只读防误退锁）",
+                    )
+                    .on_hover_text("开启后将置灰「已选课程」页面的退选按钮并拦截退课请求，防止实盘期间误操作退课。")
+                    .changed()
+                        && matches!(action, SettingsAction::None)
+                    {
+                        action = SettingsAction::Changed;
+                    }
                 });
 
                 ui.add_space(10.0);
@@ -298,6 +310,7 @@ pub fn render_settings_view(
                             cfg_changed |= ui
                                 .add(egui::Slider::new(&mut grab_cfg.max_concurrency, 1..=30).show_value(true))
                                 .changed();
+                            ui.label(RichText::new("(推荐 2~4)").color(TN::ON_SURFACE_MUTED).size(11.5));
                             ui.add_space(10.0);
                             ui.label(RichText::new("每课通道数").color(TN::ON_SURFACE));
                             cfg_changed |= ui
@@ -321,6 +334,35 @@ pub fn render_settings_view(
                                 "启动跳过与已选冲突项",
                             )
                             .changed();
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            cfg_changed |= m3_switch(
+                                ui,
+                                &mut grab_cfg.auto_promote_direct_to_favorite,
+                                "直选通道故障时自动补位转收藏",
+                            )
+                            .changed();
+                            ui.add_space(8.0);
+                            ui.add_enabled_ui(grab_cfg.auto_promote_direct_to_favorite, |ui| {
+                                cfg_changed |= m3_switch(
+                                    ui,
+                                    &mut grab_cfg.auto_unfavorite_enrolled_for_slot,
+                                    "允许取消已选课收藏腾位（不退课）",
+                                )
+                                .changed();
+                            });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("收藏上限").color(TN::ON_SURFACE_VARIANT));
+                            let mut fav_lim = grab_cfg.favorite_limit.unwrap_or(0);
+                            if ui
+                                .add(egui::DragValue::new(&mut fav_lim).range(0..=50))
+                                .on_hover_text("0 表示自动依据服务端返回判断上限")
+                                .changed()
+                            {
+                                grab_cfg.favorite_limit = if fav_lim == 0 { None } else { Some(fav_lim) };
+                                cfg_changed = true;
+                            }
                         });
                     });
                     if is_grab_running {

@@ -220,6 +220,7 @@ pub enum GrabState {
     Racing,
     BackingOff,
     Succeeded,
+    Unverified,
     Failed,
     SkippedConflict,
     Cancelled,
@@ -232,6 +233,7 @@ impl GrabState {
             GrabState::Racing => "抢课中",
             GrabState::BackingOff => "退避重试",
             GrabState::Succeeded => "抢课成功",
+            GrabState::Unverified => "待核验",
             GrabState::Failed => "已失败",
             GrabState::SkippedConflict => "冲突跳过",
             GrabState::Cancelled => "已停止",
@@ -264,23 +266,75 @@ fn default_true() -> bool {
     true
 }
 
+fn default_max_concurrency() -> usize {
+    2
+}
+
+fn default_lanes_per_course() -> usize {
+    1
+}
+
+fn default_rush_interval_min_ms() -> u64 {
+    250
+}
+
+fn default_rush_interval_max_ms() -> u64 {
+    500
+}
+
+fn default_scavenge_interval_min_ms() -> u64 {
+    800
+}
+
+fn default_scavenge_interval_max_ms() -> u64 {
+    1500
+}
+
+fn default_unknown_response_limit() -> u32 {
+    6
+}
+
+fn default_prelaunch_ms() -> u64 {
+    120
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrabConfig {
+    #[serde(default)]
     pub mode: GrabMode,
+    #[serde(default = "default_max_concurrency")]
     pub max_concurrency: usize,
+    #[serde(default = "default_lanes_per_course")]
     pub lanes_per_course: usize,
+    #[serde(default = "default_rush_interval_min_ms")]
     pub rush_interval_min_ms: u64,
+    #[serde(default = "default_rush_interval_max_ms")]
     pub rush_interval_max_ms: u64,
+    #[serde(default = "default_scavenge_interval_min_ms")]
     pub scavenge_interval_min_ms: u64,
+    #[serde(default = "default_scavenge_interval_max_ms")]
     pub scavenge_interval_max_ms: u64,
+    #[serde(default = "default_unknown_response_limit")]
     pub unknown_response_limit: u32,
+    #[serde(default)]
     pub auto_confirm_301: bool,
+    #[serde(default = "default_true")]
     pub conflict_aware_pruning: bool,
+    #[serde(default = "default_true")]
     pub skip_selected_conflicts: bool,
     #[serde(default = "default_true")]
     pub verify_success_via_selected: bool,
+    #[serde(default)]
+    pub auto_promote_direct_to_favorite: bool,
+    #[serde(default)]
+    pub auto_unfavorite_enrolled_for_slot: bool,
+    #[serde(default)]
+    pub favorite_limit: Option<usize>,
+    #[serde(default)]
     pub scheduled_start_ts: Option<f64>,
+    #[serde(default)]
     pub server_offset_ms: f64,
+    #[serde(default = "default_prelaunch_ms")]
     pub prelaunch_ms: u64,
 }
 
@@ -288,20 +342,23 @@ impl Default for GrabConfig {
     fn default() -> Self {
         Self {
             mode: GrabMode::Rush,
-            max_concurrency: 8,
-            lanes_per_course: 2,
-            rush_interval_min_ms: 60,
-            rush_interval_max_ms: 140,
-            scavenge_interval_min_ms: 200,
-            scavenge_interval_max_ms: 500,
-            unknown_response_limit: 6,
-            auto_confirm_301: true,
+            max_concurrency: default_max_concurrency(),
+            lanes_per_course: default_lanes_per_course(),
+            rush_interval_min_ms: default_rush_interval_min_ms(),
+            rush_interval_max_ms: default_rush_interval_max_ms(),
+            scavenge_interval_min_ms: default_scavenge_interval_min_ms(),
+            scavenge_interval_max_ms: default_scavenge_interval_max_ms(),
+            unknown_response_limit: default_unknown_response_limit(),
+            auto_confirm_301: false,
             conflict_aware_pruning: true,
             skip_selected_conflicts: true,
             verify_success_via_selected: true,
+            auto_promote_direct_to_favorite: false,
+            auto_unfavorite_enrolled_for_slot: false,
+            favorite_limit: None,
             scheduled_start_ts: None,
             server_offset_ms: 0.0,
-            prelaunch_ms: 120,
+            prelaunch_ms: default_prelaunch_ms(),
         }
     }
 }

@@ -5,17 +5,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chrono::{FixedOffset, NaiveDateTime, TimeZone};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::cookie::Jar;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ORIGIN, REFERER, USER_AGENT};
 use reqwest::Url;
 use serde_json::{json, Value};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::core::crypto::{encrypt_password, extract_aes_key, extract_default_batch_json};
-use crate::core::response_classifier::is_session_expired_msg;
+use crate::core::response_classifier::{is_html_or_session_error, is_session_expired_msg};
 use crate::models::{AttemptResult, BatchInfo, Course, GrabChannel, StudentInfo};
 
 pub const DEFAULT_BASE_URL: &str = "https://icourses.jlu.edu.cn";
@@ -212,6 +212,111 @@ fn now_epoch_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Parse an HTTP `Retry-After` header value (delta-seconds or RFC 2822 HTTP-date) relative to `now`.
+pub fn parse_retry_after_at(raw: &str, now: DateTime<Utc>) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(secs);
+        }
+        return None;
+    }
+    if let Ok(target) = DateTime::parse_from_rfc2822(trimmed) {
+        let delta_ms = (target.with_timezone(&Utc) - now).num_milliseconds().max(0);
+        return Some(delta_ms as f64 / 1000.0);
+    }
+    None
+}
+
+pub fn parse_retry_after(raw: &str) -> Option<f64> {
+    parse_retry_after_at(raw, Utc::now())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectFormMeta {
+    pub use_fav: bool,
+    pub has_batch_id: bool,
+    pub has_choose_volunteer: bool,
+    pub has_confirm: bool,
+    pub missing_batch_id_on_direct: bool,
+}
+
+pub type SelectForm<'a> = (Vec<(&'a str, &'a str)>, SelectFormMeta);
+
+/// Pure form builder for course selection requests (never inserts silent `"XGKC"` fallback).
+pub fn build_select_form<'a>(
+    course: &'a Course,
+    channel: GrabChannel,
+    confirm: bool,
+    is_pre_batch: bool,
+    batch_id: &'a str,
+) -> Result<SelectForm<'a>, String> {
+    let ctype = course.teaching_class_type.trim();
+    if ctype.is_empty() {
+        return Err("缺少 teaching_class_type，拒绝提交直选请求".to_string());
+    }
+    // 301 confirmations require `/elective/clazz/add` with `isConfirm=1`.
+    let use_fav = !confirm
+        && (matches!(channel, GrabChannel::Favorite)
+            || (matches!(channel, GrabChannel::Auto) && course.is_favorited));
+    let mut form: Vec<(&'a str, &'a str)> = vec![
+        ("clazzType", ctype),
+        ("clazzId", &course.course_id),
+        ("secretVal", &course.secret_val),
+    ];
+    if !course.test_clazz_id.is_empty() {
+        form.push(("testClazzId", &course.test_clazz_id));
+    }
+    let has_confirm = confirm && !use_fav;
+    if has_confirm {
+        form.push(("isConfirm", "1"));
+    }
+    let bid = batch_id.trim();
+    let has_batch_id =
+        !use_fav && (is_pre_batch || !course.test_clazz_id.is_empty()) && !bid.is_empty();
+    if has_batch_id {
+        form.push(("batchId", bid));
+    }
+    let has_choose_volunteer = !use_fav && is_pre_batch;
+    if has_choose_volunteer {
+        form.push(("chooseVolunteer", "1"));
+    }
+    let missing_batch_id_on_direct = !use_fav && bid.is_empty();
+    Ok((
+        form,
+        SelectFormMeta {
+            use_fav,
+            has_batch_id,
+            has_choose_volunteer,
+            has_confirm,
+            missing_batch_id_on_direct,
+        },
+    ))
+}
+
+/// Sanitized log summary for a selection request (never logs `secretVal` or `token`).
+pub fn format_select_request_summary(
+    course_id: &str,
+    channel: GrabChannel,
+    meta: &SelectFormMeta,
+) -> String {
+    let endpoint = if meta.use_fav {
+        "/sc/clazz/addxk"
+    } else {
+        "/elective/clazz/add"
+    };
+    format!(
+        "course={course_id} channel={} endpoint={endpoint} batchId={} chooseVolunteer={} isConfirm={}",
+        channel.label(),
+        meta.has_batch_id,
+        meta.has_choose_volunteer,
+        meta.has_confirm
+    )
+}
+
 #[async_trait]
 pub trait CourseApiClient: Send + Sync {
     fn is_demo(&self) -> bool {
@@ -233,6 +338,9 @@ pub trait CourseApiClient: Send + Sync {
     async fn fetch_student_info(&self, _batch_id: &str) -> Result<Option<StudentInfo>, String> {
         Ok(None)
     }
+    async fn current_batch_context(&self) -> (String, bool) {
+        (String::new(), false)
+    }
     async fn check_alive(&self) -> bool;
 }
 
@@ -253,6 +361,7 @@ pub struct JluApiClient {
     http: reqwest::Client,
     cookie_jar: Arc<Jar>,
     state: Arc<RwLock<SessionState>>,
+    refresh_throttle: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl JluApiClient {
@@ -285,6 +394,7 @@ impl JluApiClient {
                 current_batch: None,
                 urlmaps,
             })),
+            refresh_throttle: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -425,7 +535,9 @@ impl JluApiClient {
 
     fn parse_json(text: &str, action: &str) -> Result<Value, String> {
         if text.trim_start().starts_with('<') {
-            return Err(format!("{action}失败：服务器返回 HTML 页面（可能登录态已过期或服务维护）"));
+            return Err(format!(
+                "{action}失败：服务器返回 HTML 页面（可能登录失效或触发网关/WAF 拦截）"
+            ));
         }
         serde_json::from_str::<Value>(text).map_err(|e| format!("{action}失败：非合法 JSON ({e})"))
     }
@@ -575,9 +687,12 @@ impl CourseApiClient for JluApiClient {
                 last_err = format!("HTTP {}", status.as_u16());
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                last_err = "返回非 JSON 内容（Token 可能已失效）".to_string();
-                continue;
+            let v = match Self::parse_json(&text, "Token 登录") {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
             };
             if Self::code_of(&v) == 200 {
                 if let Some(payload) = v.get("data") {
@@ -649,43 +764,57 @@ impl CourseApiClient for JluApiClient {
 
         let grab_url = format!("{}/xsxk/elective/grablessons?batchId={}", self.base_url, batch.batch_id);
         let headers2 = self.build_headers(None, true).await;
-        if let Ok(r) = self
+        let r = self
             .send_with_retry(3, "拉取选课页面失败", || {
                 self.http.get(&grab_url).headers(headers2.clone()).send()
             })
-            .await
+            .await?;
+        let status = r.status();
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(format!(
+                "SESSION_EXPIRED: 拉取选课页面失败（HTTP {}），登录态已失效，请重新登录或导入最新 Token",
+                status.as_u16()
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "拉取选课页面失败（HTTP {}），无法获取选课路由映射",
+                status.as_u16()
+            ));
+        }
+        if !r.url().path().contains("grablessons") {
+            return Err(format!(
+                "SESSION_EXPIRED: 选课页面被重定向至 {}，登录态已失效，请重新登录或导入最新 Token",
+                r.url().path()
+            ));
+        }
+        let html = r.text().await.map_err(|e| format!("读取选课页面失败: {e}"))?;
+        let extracted = parse_urlmaps(&html);
+        let menus = parse_menu_list(&html);
+        let campus = parse_current_campus(&html);
+
         {
-            if r.url().path().contains("grablessons") {
-                if let Ok(html) = r.text().await {
-                    let extracted = parse_urlmaps(&html);
-                    let menus = parse_menu_list(&html);
-                    let campus = parse_current_campus(&html);
-
-                    {
-                        let mut st = self.state.write().await;
-                        if !extracted.is_empty() {
-                            st.urlmaps.extend(extracted);
-                        }
-                        if let Some(code) = campus {
-                            st.campus_code = code;
-                        }
-                        if !menus.is_empty() {
-                            st.discovered_menus = menus.clone();
-                        }
-                    }
-
-                    for (code, name) in menus {
-                        if !enriched.clazz_type_list.iter().any(|c| c == &code) {
-                            enriched.clazz_type_list.push(code.clone());
-                        }
-                        if !name.is_empty() {
-                            enriched.custom_type_names.insert(code, name);
-                        }
-                    }
-                    self.state.write().await.current_batch = Some(enriched.clone());
-                }
+            let mut st = self.state.write().await;
+            if !extracted.is_empty() {
+                st.urlmaps.extend(extracted);
+            }
+            if let Some(code) = campus {
+                st.campus_code = code;
+            }
+            if !menus.is_empty() {
+                st.discovered_menus = menus.clone();
             }
         }
+
+        for (code, name) in menus {
+            if !enriched.clazz_type_list.iter().any(|c| c == &code) {
+                enriched.clazz_type_list.push(code.clone());
+            }
+            if !name.is_empty() {
+                enriched.custom_type_names.insert(code, name);
+            }
+        }
+        self.state.write().await.current_batch = Some(enriched.clone());
         Ok(enriched)
     }
 
@@ -797,7 +926,7 @@ impl CourseApiClient for JluApiClient {
     async fn get_selected_courses(&self) -> Result<Vec<Course>, String> {
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
         let url = format!("{}/xsxk/elective/select", self.base_url);
-        let text = self
+        let resp = self
             .send_with_retry(3, "读取已选课程失败", || {
                 self.http
                     .post(&url)
@@ -805,10 +934,15 @@ impl CourseApiClient for JluApiClient {
                     .form(&Vec::<(&str, &str)>::new())
                     .send()
             })
-            .await?
-            .text()
-            .await
-            .unwrap_or_default();
+            .await?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(format!(
+                "SESSION_EXPIRED: 读取已选课程失败（HTTP {}），请重新登录或导入最新 Token",
+                status.as_u16()
+            ));
+        }
+        let text = resp.text().await.unwrap_or_default();
         let v = Self::parse_json(&text, "读取已选课程")?;
         if Self::code_of(&v) != 200 {
             return Err(v.get("msg").and_then(|x| x.as_str()).unwrap_or("读取失败").to_string());
@@ -824,7 +958,7 @@ impl CourseApiClient for JluApiClient {
     async fn get_server_favorites(&self) -> Result<Vec<Course>, String> {
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
         let url = format!("{}/xsxk/sc/clazz/list", self.base_url);
-        let text = self
+        let resp = self
             .send_with_retry(3, "读取官网收藏失败", || {
                 self.http
                     .post(&url)
@@ -832,10 +966,15 @@ impl CourseApiClient for JluApiClient {
                     .form(&Vec::<(&str, &str)>::new())
                     .send()
             })
-            .await?
-            .text()
-            .await
-            .unwrap_or_default();
+            .await?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(format!(
+                "SESSION_EXPIRED: 读取官网收藏失败（HTTP {}），请重新登录或导入最新 Token",
+                status.as_u16()
+            ));
+        }
+        let text = resp.text().await.unwrap_or_default();
         let v = Self::parse_json(&text, "读取官网收藏")?;
         if Self::code_of(&v) != 200 {
             return Err(v.get("msg").and_then(|x| x.as_str()).unwrap_or("读取失败").to_string());
@@ -849,9 +988,12 @@ impl CourseApiClient for JluApiClient {
     }
 
     async fn add_server_favorite(&self, course: &Course) -> Result<(bool, String), String> {
+        let ctype = course.teaching_class_type.trim();
+        if ctype.is_empty() {
+            return Err("缺少 teaching_class_type，拒绝提交请求（请先刷新课程信息）".to_string());
+        }
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
         let url = format!("{}/xsxk/sc/clazz/add", self.base_url);
-        let ctype = if course.teaching_class_type.is_empty() { "XGKC" } else { &course.teaching_class_type };
         let mut form = vec![
             ("clazzId", course.course_id.as_str()),
             ("secretVal", course.secret_val.as_str()),
@@ -882,9 +1024,12 @@ impl CourseApiClient for JluApiClient {
     }
 
     async fn remove_server_favorite(&self, course: &Course) -> Result<(bool, String), String> {
+        let ctype = course.teaching_class_type.trim();
+        if ctype.is_empty() {
+            return Err("缺少 teaching_class_type，拒绝提交请求（请先刷新课程信息）".to_string());
+        }
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
         let url = format!("{}/xsxk/sc/clazz/del", self.base_url);
-        let ctype = if course.teaching_class_type.is_empty() { "XGKC" } else { &course.teaching_class_type };
         let text = self
             .http
             .post(&url)
@@ -911,47 +1056,23 @@ impl CourseApiClient for JluApiClient {
     }
 
     async fn select_course_once(&self, course: &Course, channel: GrabChannel, confirm: bool) -> AttemptResult {
-        // 301 confirmations require `/elective/clazz/add` with `isConfirm=1`.
-        let use_fav = !confirm
-            && (matches!(channel, GrabChannel::Favorite)
-                || (matches!(channel, GrabChannel::Auto) && course.is_favorited));
-        let url = if use_fav {
+        let (batch_id, is_pre_batch) = self.current_batch_context().await;
+        let (form, meta) = match build_select_form(course, channel, confirm, is_pre_batch, &batch_id) {
+            Ok(res) => res,
+            Err(err) => {
+                return AttemptResult {
+                    status_code: None,
+                    body: String::new(),
+                    error: Some(err),
+                    retry_after_sec: None,
+                };
+            }
+        };
+        let url = if meta.use_fav {
             format!("{}/xsxk/sc/clazz/addxk", self.base_url)
         } else {
             self.resolve_url("/elective/clazz/add").await
         };
-        let ctype = if course.teaching_class_type.is_empty() { "XGKC" } else { &course.teaching_class_type };
-        let mut form: Vec<(&str, &str)> = vec![
-            ("clazzType", ctype),
-            ("clazzId", &course.course_id),
-            ("secretVal", &course.secret_val),
-        ];
-        if !course.test_clazz_id.is_empty() {
-            form.push(("testClazzId", &course.test_clazz_id));
-        }
-        if confirm && !use_fav {
-            form.push(("isConfirm", "1"));
-        }
-        let (is_pre_batch, batch_id) = {
-            let st = self.state.read().await;
-            let pre = st
-                .current_batch
-                .as_ref()
-                .map(|b| b.type_code == "01")
-                .unwrap_or(false);
-            let bid = st
-                .current_batch
-                .as_ref()
-                .map(|b| b.batch_id.clone())
-                .unwrap_or_default();
-            (pre, bid)
-        };
-        if !use_fav && (is_pre_batch || !course.test_clazz_id.is_empty()) && !batch_id.is_empty() {
-            form.push(("batchId", batch_id.as_str()));
-        }
-        if !use_fav && is_pre_batch {
-            form.push(("chooseVolunteer", "1"));
-        }
 
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
         let mut resp = match self.http.post(&url).headers(headers.clone()).form(&form).send().await {
@@ -966,7 +1087,7 @@ impl CourseApiClient for JluApiClient {
             }
         };
 
-        if !use_fav && resp.status().as_u16() == 404 && url.ends_with("/xsxk/elective/clazz/add") {
+        if !meta.use_fav && resp.status().as_u16() == 404 && url.ends_with("/xsxk/elective/clazz/add") {
             let fallback_url = format!("{}/xsxk/elective/jlu/clazz/add", self.base_url);
             if let Ok(r2) = self.http.post(&fallback_url).headers(headers).form(&form).send().await {
                 if r2.status().as_u16() != 404 {
@@ -985,8 +1106,7 @@ impl CourseApiClient for JluApiClient {
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|&n| n > 0.0);
+            .and_then(parse_retry_after);
         let body = resp.text().await.unwrap_or_default();
         AttemptResult {
             status_code: Some(status),
@@ -997,9 +1117,12 @@ impl CourseApiClient for JluApiClient {
     }
 
     async fn drop_course(&self, course: &Course) -> Result<(bool, String), String> {
+        let ctype = course.teaching_class_type.trim();
+        if ctype.is_empty() {
+            return Err("缺少 teaching_class_type，拒绝提交请求（请先刷新课程信息）".to_string());
+        }
         let url = self.resolve_url("/elective/clazz/del").await;
         let headers = self.build_headers(Some(self.grab_referer().await), true).await;
-        let ctype = if course.teaching_class_type.is_empty() { "XGKC" } else { &course.teaching_class_type };
         let text = self
             .http
             .post(&url)
@@ -1028,6 +1151,11 @@ impl CourseApiClient for JluApiClient {
     async fn refresh_course_secrets(&self, courses: &[Course]) -> Result<HashMap<String, Course>, String> {
         let mut out = HashMap::new();
         let fav_res = self.get_server_favorites().await;
+        if let Err(ref e) = fav_res {
+            if is_html_or_session_error(e) {
+                return Err(e.clone());
+            }
+        }
         let fav_ok = fav_res.is_ok();
         let fav_map: HashMap<String, Course> = fav_res
             .unwrap_or_default()
@@ -1035,6 +1163,10 @@ impl CourseApiClient for JluApiClient {
             .map(|c| (c.course_id.clone(), c))
             .collect();
         let mut cache: HashMap<(String, String), Vec<Course>> = HashMap::new();
+        let mut throttled = false;
+        let mut any_search_succeeded = false;
+        let mut had_search_error: Option<String> = None;
+        let min_cooldown = Duration::from_millis(if cfg!(test) { 0 } else { 800 });
 
         for c in courses {
             if let Some(f) = fav_map.get(&c.course_id) {
@@ -1056,6 +1188,21 @@ impl CourseApiClient for JluApiClient {
             if kw.is_empty() {
                 continue;
             }
+            if !throttled && !min_cooldown.is_zero() {
+                let wait = {
+                    let mut last = self.refresh_throttle.lock().await;
+                    let now = std::time::Instant::now();
+                    let rem = last
+                        .and_then(|t| min_cooldown.checked_sub(now.saturating_duration_since(t)))
+                        .unwrap_or(Duration::ZERO);
+                    *last = Some(now + rem);
+                    rem
+                };
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                throttled = true;
+            }
             let key = (ctype.clone(), kw.clone());
             if !cache.contains_key(&key) {
                 let q = CourseQuery {
@@ -1065,12 +1212,19 @@ impl CourseApiClient for JluApiClient {
                     keyword: &kw,
                     ..Default::default()
                 };
-                let found = self
-                    .search_courses(&q)
-                    .await
-                    .map(|(cs, _)| cs)
-                    .unwrap_or_default();
-                cache.insert(key.clone(), found);
+                match self.search_courses(&q).await {
+                    Ok((cs, _)) => {
+                        any_search_succeeded = true;
+                        cache.insert(key.clone(), cs);
+                    }
+                    Err(e) => {
+                        if is_html_or_session_error(&e) {
+                            return Err(e);
+                        }
+                        had_search_error = Some(e);
+                        cache.insert(key.clone(), Vec::new());
+                    }
+                }
             }
             let mut hit = cache
                 .get(&key)
@@ -1086,12 +1240,19 @@ impl CourseApiClient for JluApiClient {
                         keyword: &kw,
                         ..Default::default()
                     };
-                    let found = self
-                        .search_courses(&q)
-                        .await
-                        .map(|(cs, _)| cs)
-                        .unwrap_or_default();
-                    cache.insert(all_key.clone(), found);
+                    match self.search_courses(&q).await {
+                        Ok((cs, _)) => {
+                            any_search_succeeded = true;
+                            cache.insert(all_key.clone(), cs);
+                        }
+                        Err(e) => {
+                            if is_html_or_session_error(&e) {
+                                return Err(e);
+                            }
+                            had_search_error = Some(e);
+                            cache.insert(all_key.clone(), Vec::new());
+                        }
+                    }
                 }
                 hit = cache
                     .get(&all_key)
@@ -1105,7 +1266,27 @@ impl CourseApiClient for JluApiClient {
                 out.insert(c.course_id.clone(), fresh);
             }
         }
+        if out.is_empty() && !any_search_succeeded {
+            if let Some(err) = had_search_error {
+                return Err(err);
+            }
+        }
         Ok(out)
+    }
+
+    async fn current_batch_context(&self) -> (String, bool) {
+        let st = self.state.read().await;
+        let bid = st
+            .current_batch
+            .as_ref()
+            .map(|b| b.batch_id.clone())
+            .unwrap_or_default();
+        let pre = st
+            .current_batch
+            .as_ref()
+            .map(|b| b.type_code == "01")
+            .unwrap_or(false);
+        (bid, pre)
     }
 
     async fn fetch_student_info(&self, batch_id: &str) -> Result<Option<StudentInfo>, String> {
@@ -1440,5 +1621,120 @@ mod tests {
         assert!(r.body.contains("已进入选课队列"));
 
         assert!(!client.check_alive().await);
+    }
+
+    #[test]
+    fn test_retry_after_delta_and_http_date() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap();
+        assert_eq!(parse_retry_after_at("3", now), Some(3.0));
+        assert_eq!(parse_retry_after_at("12.5", now), Some(12.5));
+        assert_eq!(parse_retry_after_at("0", now), Some(0.0));
+        assert_eq!(parse_retry_after_at("-1", now), None);
+        assert_eq!(parse_retry_after_at("invalid", now), None);
+
+        let future = (now + chrono::Duration::seconds(30)).to_rfc2822();
+        let parsed = parse_retry_after_at(&future, now).unwrap();
+        assert!((parsed - 30.0).abs() < 0.05);
+
+        let past = (now - chrono::Duration::seconds(15)).to_rfc2822();
+        assert_eq!(parse_retry_after_at(&past, now), Some(0.0));
+    }
+
+    #[test]
+    fn test_build_select_form_validation_and_redaction() {
+        let empty_type = Course {
+            course_id: "C1".into(),
+            teaching_class_type: "  ".into(),
+            secret_val: "TOP_SECRET_VAL".into(),
+            ..Default::default()
+        };
+        assert!(build_select_form(&empty_type, GrabChannel::Direct, false, false, "B1").is_err());
+
+        let fav_course = Course {
+            course_id: "C2".into(),
+            teaching_class_type: "TJKC".into(),
+            secret_val: "TOP_SECRET_VAL".into(),
+            is_favorited: true,
+            ..Default::default()
+        };
+        let (form, meta) = build_select_form(&fav_course, GrabChannel::Auto, true, true, "B1").unwrap();
+        assert!(!meta.use_fav);
+        assert!(meta.has_confirm);
+        assert!(meta.has_batch_id);
+        assert!(meta.has_choose_volunteer);
+        assert!(!meta.missing_batch_id_on_direct);
+        assert!(form.iter().any(|(k, v)| *k == "isConfirm" && *v == "1"));
+        assert!(form.iter().any(|(k, v)| *k == "chooseVolunteer" && *v == "1"));
+        assert!(form.iter().any(|(k, v)| *k == "batchId" && *v == "B1"));
+
+        let summary = format_select_request_summary("C2", GrabChannel::Auto, &meta);
+        assert!(!summary.contains("TOP_SECRET_VAL"));
+        assert!(summary.contains("isConfirm=true"));
+
+        let (_, no_bid) = build_select_form(&fav_course, GrabChannel::Direct, false, false, "").unwrap();
+        assert!(no_bid.missing_batch_id_on_direct);
+
+        let err = JluApiClient::parse_json("<!DOCTYPE html><html>waf</html>", "查询").unwrap_err();
+        assert!(err.contains("服务器返回 HTML 页面"));
+    }
+
+    #[tokio::test]
+    async fn test_set_batch_rejects_redirect_401_and_500() {
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let m_srv = mode.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let m = m_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                    let resp = if path.starts_with("/xsxk/elective/user") {
+                        let body = json!({"code": 200, "data": {"student": {"XH": "1", "electiveBatchList": [{"code": "B1"}]}}}).to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    } else if path.starts_with("/xsxk/elective/grablessons") {
+                        match m.load(std::sync::atomic::Ordering::SeqCst) {
+                            0 => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                            1 => "HTTP/1.1 302 Found\r\nLocation: /xsxk/profile/index.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                            _ => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr".to_string(),
+                        }
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 10\r\nConnection: close\r\n\r\n<html>ok</".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = JluApiClient::new(&format!("http://{addr}"), false);
+        let batch = BatchInfo { batch_id: "B1".into(), ..Default::default() };
+
+        mode.store(0, std::sync::atomic::Ordering::SeqCst);
+        let e401 = client.set_batch(&batch).await.unwrap_err();
+        assert!(is_html_or_session_error(&e401));
+
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let eredir = client.set_batch(&batch).await.unwrap_err();
+        assert!(is_html_or_session_error(&eredir));
+
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let e500 = client.set_batch(&batch).await.unwrap_err();
+        assert!(e500.contains("500"));
+
+        let empty_course = Course { course_id: "X".into(), teaching_class_type: "".into(), ..Default::default() };
+        assert!(client.add_server_favorite(&empty_course).await.is_err());
+        assert!(client.remove_server_favorite(&empty_course).await.is_err());
+        assert!(client.drop_course(&empty_course).await.is_err());
     }
 }

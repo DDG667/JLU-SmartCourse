@@ -158,6 +158,7 @@ pub fn render_grab_view(
             ui.add_enabled_ui(!st.running, |ui| {
                 ui.label(RichText::new("并发数").color(TN::ON_SURFACE_VARIANT));
                 ui.add(egui::Slider::new(&mut st.config.max_concurrency, 1..=30).show_value(true));
+                ui.label(RichText::new("(推荐 2~4)").color(TN::ON_SURFACE_MUTED).size(11.5));
                 ui.label(RichText::new("每课通道").color(TN::ON_SURFACE_VARIANT));
                 ui.add(egui::DragValue::new(&mut st.config.lanes_per_course).range(1..=3));
             });
@@ -185,6 +186,27 @@ pub fn render_grab_view(
             m3_switch(ui, &mut st.config.auto_confirm_301, "自动通过 301 确认");
             ui.add_space(8.0);
             m3_switch(ui, &mut st.config.verify_success_via_selected, "入队后二次核验已选结果");
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!st.running, |ui| {
+                m3_switch(
+                    ui,
+                    &mut st.config.auto_promote_direct_to_favorite,
+                    "直选通道故障时自动补位转收藏",
+                )
+                .on_hover_text("仅在直选遇到 404 或刷新秘钥后仍报参数校验不通过时触发，绝不因容量满/冲突/429 触发。");
+                ui.add_space(8.0);
+                ui.add_enabled_ui(st.config.auto_promote_direct_to_favorite, |ui| {
+                    m3_switch(
+                        ui,
+                        &mut st.config.auto_unfavorite_enrolled_for_slot,
+                        "允许取消已选课收藏腾位（不退课）",
+                    )
+                    .on_hover_text("仅对已通过 /elective/select 核验已选的课程调用 /sc/clazz/del 取消收藏；绝不调用退课接口。建议先手动干跑确认 sc/clazz/del 有效。");
+                });
+            });
         });
 
         ui.add_space(8.0);
@@ -252,7 +274,9 @@ pub fn render_grab_view(
                 for snap in &st.snapshots {
                     let (bg, fg) = match snap.state {
                         GrabState::Succeeded => (TN::SUCCESS_CONTAINER, TN::SUCCESS),
-                        GrabState::SkippedConflict => (TN::WARNING_CONTAINER, TN::WARNING),
+                        GrabState::Unverified | GrabState::SkippedConflict => {
+                            (TN::WARNING_CONTAINER, TN::WARNING)
+                        }
                         GrabState::Failed => (TN::ERROR_CONTAINER, TN::ERROR),
                         GrabState::Racing | GrabState::BackingOff => (TN::TERTIARY_CONTAINER, TN::TERTIARY),
                         GrabState::Waiting | GrabState::Cancelled => (TN::SURFACE_HIGH, TN::ON_SURFACE_VARIANT),
@@ -273,11 +297,19 @@ pub fn render_grab_view(
                                         .size(12.0),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
+                                    let msg_color = if snap.state == GrabState::Unverified {
+                                        TN::WARNING
+                                    } else {
+                                        TN::ON_SURFACE_VARIANT
+                                    };
+                                    let lbl = ui.label(
                                         RichText::new(&snap.message)
-                                            .color(TN::ON_SURFACE_VARIANT)
+                                            .color(msg_color)
                                             .size(12.0),
                                     );
+                                    if snap.state == GrabState::Unverified {
+                                        lbl.on_hover_text("核验超时，请立即到官方浏览器刷新已选列表确认。");
+                                    }
                                 });
                             });
                         });
