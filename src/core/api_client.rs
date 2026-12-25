@@ -47,13 +47,23 @@ pub fn parse_urlmaps(html: &str) -> HashMap<String, String> {
     map
 }
 
+/// Decode JSON string escapes such as `\u63A8\u8350\u8BFE\u7A0B` emitted by Thymeleaf/JS.
+fn decode_json_string_escapes(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
+}
+
 /// Extract `(teachingClassType, displayName)` menu tabs from grablessons HTML.
 /// Skips `YXKC` and `SCKC` which already have dedicated sidebar views.
 pub fn parse_menu_list(html: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut push_unique = |code: &str, name: &str| {
-        let c = code.trim();
-        let n = name.trim();
+        let c = decode_json_string_escapes(code);
+        let n = decode_json_string_escapes(name);
+        let c = c.trim();
+        let n = n.trim();
         if c.is_empty() || matches!(c, "YXKC" | "SCKC") {
             return;
         }
@@ -1057,9 +1067,9 @@ mod tests {
         let html = r#"
             var currentCampus = {"code":"01","name":"前卫校区"};
             menuList = [
-                {"teachingClassType":"TJKC","displayName":"推荐课程"},
-                {"teachingClassType":"TSJYHXKC","displayName":"通识教育核心课"},
-                {"displayName":"美育类课程","teachingClassType":"MYLKC"},
+                {"teachingClassType":"TJKC","displayName":"\u63A8\u8350\u8BFE\u7A0B"},
+                {"teachingClassType":"TSJYHXKC","displayName":"\u901A\u8BC6\u6559\u80B2\u6838\u5FC3\u8BFE"},
+                {"displayName":"\u7F8E\u80B2\u7C7B\u8BFE\u7A0B","teachingClassType":"MYLKC"},
                 {"teachingClassType":"YXKC","displayName":"已选课程"},
                 {"teachingClassType":"SCKC","displayName":"收藏课程"}
             ];

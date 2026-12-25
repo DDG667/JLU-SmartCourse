@@ -1,13 +1,27 @@
-//! Android Google Calendar-style Material 3 Weekly Timetable + Tokyo Night Conflict Matrix.
+//! Weekly Timetable with per-course deduplication, block merging, Green/Yellow/Red
+//! conflict coloring, and clipped auto-wrapping text.
 
-use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
 
 use crate::core::conflict_engine::build_queue_conflict_report;
-use crate::models::{Course, GrabItem, TimeSlot, DAY_NAMES, DAY_SHORT};
+use crate::models::{format_week_mask, Course, GrabItem, TimeSlot, DAY_NAMES, DAY_SHORT};
 use crate::ui::components::{
     m3_card, m3_filter_chip, m3_outlined_button, m3_status_pill, m3_tinted_card, m3_tonal_button,
 };
-use crate::ui::theme::{course_card_colors, TN};
+use crate::ui::theme::TN;
+
+// Conflict color scheme (derived from JLU_schedule dark pastel tones):
+//   0 conflicting courses -> Green
+//   2 conflicting courses -> Yellow
+//   3+ conflicting courses -> Red
+const GREEN_BG: Color32 = Color32::from_rgb(0x2B, 0x46, 0x25);
+const GREEN_FG: Color32 = Color32::from_rgb(0xD8, 0xF4, 0xD2);
+const YELLOW_BG: Color32 = Color32::from_rgb(0x4A, 0x3E, 0x21);
+const YELLOW_FG: Color32 = Color32::from_rgb(0xFF, 0xE6, 0xA8);
+const RED_BG: Color32 = Color32::from_rgb(0x4A, 0x21, 0x2A);
+const RED_FG: Color32 = Color32::from_rgb(0xFF, 0xD7, 0xE0);
 
 pub enum TimetableAction {
     None,
@@ -40,20 +54,60 @@ impl Default for TimetableViewState {
 }
 
 #[derive(Clone)]
-struct CellEntry {
+struct CellCourse {
     source: &'static str, // "selected" | "queue" | "queue_paused" | "preview"
     course: Course,
-    slot: TimeSlot,
+    combined_week_mask: u64,
+    slots: Vec<TimeSlot>,
 }
 
-fn short_title(name: &str, max_chars: usize) -> String {
-    let mut chars = name.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
+/// Count how many distinct courses in `entries` genuinely overlap in week mask with at least one other distinct course.
+fn count_conflicting_courses(entries: &[CellCourse]) -> usize {
+    if entries.len() < 2 {
+        return 0;
     }
+    let mut conflicting = 0usize;
+    for i in 0..entries.len() {
+        let mut hits_other = false;
+        for j in 0..entries.len() {
+            if i != j && (entries[i].combined_week_mask & entries[j].combined_week_mask) != 0 {
+                hits_other = true;
+                break;
+            }
+        }
+        if hits_other {
+            conflicting += 1;
+        }
+    }
+    conflicting
+}
+
+fn cell_signature(entries: &[CellCourse], highlight_conflicts: bool) -> (Vec<String>, usize) {
+    let mut ids: Vec<String> = entries.iter().map(|e| e.course.course_id.clone()).collect();
+    ids.sort();
+    let conflict_cnt = if highlight_conflicts {
+        count_conflicting_courses(entries)
+    } else {
+        0
+    };
+    (ids, conflict_cnt)
+}
+
+fn source_tag(source: &str) -> &'static str {
+    match source {
+        "selected" => "已",
+        "queue" => "抢",
+        "queue_paused" => "停",
+        _ => "预",
+    }
+}
+
+fn first_location(entries: &[CellCourse]) -> &str {
+    entries
+        .first()
+        .and_then(|e| e.slots.iter().find(|s| !s.location.is_empty()))
+        .map(|s| s.location.as_str())
+        .unwrap_or("")
 }
 
 pub fn render_timetable_view(
@@ -68,13 +122,14 @@ pub fn render_timetable_view(
         ui.label(
             RichText::new("周课表与冲突分析矩阵")
                 .color(TN::ON_SURFACE_BRIGHT)
-                .size(19.0)
+                .size(18.5)
                 .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             m3_status_pill(ui, "预览", TN::SECONDARY_CONTAINER, TN::SECONDARY);
-            m3_status_pill(ui, "冲突重叠", TN::ERROR_CONTAINER, TN::ERROR);
-            m3_status_pill(ui, "每门课程独立配色 (JLU_schedule)", TN::SURFACE_HIGH, TN::ON_SURFACE_VARIANT);
+            m3_status_pill(ui, "3+门冲突", RED_BG, TN::ERROR);
+            m3_status_pill(ui, "2门冲突", YELLOW_BG, TN::WARNING);
+            m3_status_pill(ui, "无冲突", GREEN_BG, TN::SUCCESS);
         });
     });
     ui.add_space(6.0);
@@ -115,8 +170,8 @@ pub fn render_timetable_view(
     });
     ui.add_space(8.0);
 
-    // Populate 12 x 7 cell matrix
-    let mut cells: Vec<Vec<Vec<CellEntry>>> = vec![vec![Vec::new(); 7]; 12];
+    // Populate 12 x 7 cell matrix with deduplication by course_id
+    let mut cells: Vec<Vec<Vec<CellCourse>>> = vec![vec![Vec::new(); 7]; 12];
     let mut place = |src: &'static str, course: &Course| {
         for slot in &course.time_slots {
             if !slot.matches_week(st.week_filter) {
@@ -127,11 +182,20 @@ pub fn render_timetable_view(
             }
             let d = (slot.day_of_week - 1) as usize;
             for sec in slot.start_section.max(1)..=slot.end_section.min(12) {
-                cells[(sec - 1) as usize][d].push(CellEntry {
-                    source: src,
-                    course: course.clone(),
-                    slot: slot.clone(),
-                });
+                let bucket = &mut cells[(sec - 1) as usize][d];
+                if let Some(existing) = bucket.iter_mut().find(|e| e.course.course_id == course.course_id) {
+                    existing.combined_week_mask |= slot.week_mask;
+                    if !existing.slots.contains(slot) {
+                        existing.slots.push(slot.clone());
+                    }
+                } else {
+                    bucket.push(CellCourse {
+                        source: src,
+                        course: course.clone(),
+                        combined_week_mask: slot.week_mask,
+                        slots: vec![slot.clone()],
+                    });
+                }
             }
         }
     };
@@ -155,16 +219,16 @@ pub fn render_timetable_view(
 
     let total_w = ui.available_width();
     let total_h = ui.available_height().max(420.0);
-    let side_w = (total_w * 0.31).clamp(260.0, 360.0);
+    let side_w = (total_w * 0.30).clamp(260.0, 350.0);
     let grid_w = (total_w - side_w - 14.0).max(460.0);
 
     ui.horizontal_top(|ui| {
-        // Left: Custom-painted M3 Calendar Weekly Grid
+        // Left: Merged-block rounded desktop timetable grid
         ui.allocate_ui(Vec2::new(grid_w, total_h), |ui| {
-            let header_h = 30.0;
-            let time_col_w = 50.0;
-            let cell_w = ((grid_w - time_col_w - 8.0) / 7.0).max(52.0);
-            let cell_h = ((total_h - header_h - 14.0) / 12.0).max(34.0);
+            let header_h = 30.0_f32;
+            let time_col_w = 48.0_f32;
+            let cell_w = ((grid_w - time_col_w - 8.0) / 7.0).max(56.0_f32);
+            let cell_h = ((total_h - header_h - 14.0) / 12.0).max(36.0_f32);
             let full_size = Vec2::new(time_col_w + cell_w * 7.0, header_h + cell_h * 12.0);
 
             egui::Frame::new()
@@ -191,11 +255,14 @@ pub fn render_timetable_view(
                         );
                     }
 
-                    // Rows (sections 1..=12)
+                    // Section labels & horizontal dividers
                     for r in 0..12 {
                         let y = rect.top() + header_h + r as f32 * cell_h;
                         let part = if r < 4 { "早" } else if r < 8 { "午" } else { "晚" };
-                        let lr = Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(time_col_w, cell_h));
+                        let lr = Rect::from_min_size(
+                            Pos2::new(rect.left(), y),
+                            Vec2::new(time_col_w, cell_h),
+                        );
                         painter.text(
                             lr.center(),
                             Align2::CENTER_CENTER,
@@ -203,121 +270,170 @@ pub fn render_timetable_view(
                             FontId::proportional(10.5),
                             TN::ON_SURFACE_MUTED,
                         );
-
-                        // Horizontal divider (stronger between morning/afternoon/night)
-                        let div_color = if r == 4 || r == 8 { TN::OUTLINE_VARIANT } else { TN::SURFACE_HIGHEST };
+                        let div_color = if r == 4 || r == 8 {
+                            TN::OUTLINE_VARIANT
+                        } else {
+                            TN::SURFACE_HIGHEST
+                        };
                         painter.line_segment(
                             [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
                             Stroke::new(if r == 4 || r == 8 { 1.4_f32 } else { 0.8_f32 }, div_color),
                         );
+                    }
 
-                        for d in 0..7 {
-                            let x = rect.left() + time_col_w + d as f32 * cell_w;
-                            let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
-
-                            if st.active_cell == Some((r, d)) {
-                                painter.rect_stroke(
-                                    cell_rect.shrink(1.0),
-                                    CornerRadius::same(6),
-                                    Stroke::new(1.8_f32, TN::PRIMARY),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-
+                    // Draw merged vertical course blocks per day column
+                    for d in 0..7 {
+                        let x = rect.left() + time_col_w + d as f32 * cell_w;
+                        let mut r = 0usize;
+                        while r < 12 {
                             let entries = &cells[r][d];
                             if entries.is_empty() {
+                                // Show active selection highlight even on empty cell
+                                if st.active_cell == Some((r, d)) {
+                                    let y = rect.top() + header_h + r as f32 * cell_h;
+                                    let cr = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
+                                    painter.rect_stroke(
+                                        cr.shrink(1.5),
+                                        CornerRadius::same(6),
+                                        Stroke::new(1.6_f32, TN::PRIMARY),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                r += 1;
                                 continue;
                             }
 
-                            let mut has_conflict = false;
-                            if st.highlight_conflicts && entries.len() >= 2 {
-                                'outer: for i in 0..entries.len() {
-                                    for j in (i + 1)..entries.len() {
-                                        if entries[i].course.course_id != entries[j].course.course_id
-                                            && entries[i].slot.overlaps(&entries[j].slot).is_some()
-                                        {
-                                            has_conflict = true;
-                                            break 'outer;
-                                        }
-                                    }
+                            let (sig_ids, conflict_cnt) = cell_signature(entries, st.highlight_conflicts);
+                            let mut r_end = r;
+                            while r_end + 1 < 12 {
+                                let next_entries = &cells[r_end + 1][d];
+                                if next_entries.is_empty() {
+                                    break;
+                                }
+                                let (nsig, ncnt) = cell_signature(next_entries, st.highlight_conflicts);
+                                if nsig == sig_ids && ncnt == conflict_cnt {
+                                    r_end += 1;
+                                } else {
+                                    break;
                                 }
                             }
 
-                            let first = &entries[0];
-                            let color_key = if !first.course.course_code.is_empty() {
-                                &first.course.course_code
-                            } else if !first.course.course_name.is_empty() {
-                                &first.course.course_name
-                            } else {
-                                &first.course.course_id
-                            };
-                            let (pal_bg, pal_fg) = course_card_colors(color_key);
+                            let span_rows = (r_end - r + 1) as f32;
+                            let y_top = rect.top() + header_h + r as f32 * cell_h;
+                            let block_rect = Rect::from_min_size(
+                                Pos2::new(x, y_top),
+                                Vec2::new(cell_w, span_rows * cell_h),
+                            );
+                            let card = block_rect.shrink(2.5);
 
-                            let (bg, accent, text_fg, border) = if has_conflict {
+                            let has_preview = entries.iter().any(|e| e.source == "preview");
+                            let all_paused = entries.iter().all(|e| e.source == "queue_paused");
+
+                            // Green = no conflict, Yellow = 2 conflicting courses, Red = 3+ conflicting courses
+                            let (bg, accent, text_fg, border) = if conflict_cnt >= 3 {
+                                (RED_BG, TN::ERROR, RED_FG, Stroke::new(1.5_f32, TN::ERROR))
+                            } else if conflict_cnt == 2 {
+                                (YELLOW_BG, TN::WARNING, YELLOW_FG, Stroke::new(1.3_f32, TN::WARNING))
+                            } else if has_preview {
                                 (
-                                    eframe::egui::Color32::from_rgb(0x4A, 0x21, 0x2A),
-                                    TN::ERROR,
-                                    TN::ERROR,
-                                    Stroke::new(1.4_f32, TN::ERROR),
-                                )
-                            } else if entries.iter().any(|e| e.source == "preview") {
-                                (
-                                    pal_bg,
+                                    GREEN_BG,
                                     TN::SECONDARY,
-                                    pal_fg,
+                                    GREEN_FG,
                                     Stroke::new(1.3_f32, TN::SECONDARY),
                                 )
-                            } else if first.source == "queue_paused" {
+                            } else if all_paused {
                                 (
-                                    eframe::egui::Color32::from_rgba_unmultiplied(pal_bg.r(), pal_bg.g(), pal_bg.b(), 155),
-                                    eframe::egui::Color32::from_rgba_unmultiplied(pal_fg.r(), pal_fg.g(), pal_fg.b(), 155),
-                                    eframe::egui::Color32::from_rgba_unmultiplied(pal_fg.r(), pal_fg.g(), pal_fg.b(), 175),
+                                    Color32::from_rgba_unmultiplied(GREEN_BG.r(), GREEN_BG.g(), GREEN_BG.b(), 145),
+                                    Color32::from_rgba_unmultiplied(TN::SUCCESS.r(), TN::SUCCESS.g(), TN::SUCCESS.b(), 145),
+                                    Color32::from_rgba_unmultiplied(GREEN_FG.r(), GREEN_FG.g(), GREEN_FG.b(), 170),
                                     Stroke::NONE,
                                 )
-                            } else if first.source == "queue" {
+                            } else if entries.iter().any(|e| e.source == "queue") {
                                 (
-                                    pal_bg,
-                                    pal_fg,
-                                    pal_fg,
-                                    Stroke::new(
-                                        1.0_f32,
-                                        eframe::egui::Color32::from_rgba_unmultiplied(pal_fg.r(), pal_fg.g(), pal_fg.b(), 110),
-                                    ),
+                                    GREEN_BG,
+                                    TN::SUCCESS,
+                                    GREEN_FG,
+                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x9e, 0xce, 0x6a, 110)),
                                 )
                             } else {
-                                // Already selected
-                                (pal_bg, pal_fg, pal_fg, Stroke::NONE)
+                                (GREEN_BG, TN::SUCCESS, GREEN_FG, Stroke::NONE)
                             };
 
-                            let card = cell_rect.shrink(2.0);
                             painter.rect(card, CornerRadius::same(6), bg, border, egui::StrokeKind::Inside);
-                            // Desktop left 3px accent stripe (keeping original shape, JLU_schedule colors!)
+                            // Desktop left 3px accent stripe
                             let bar = Rect::from_min_size(
-                                Pos2::new(card.left() + 1.0, card.top() + 3.0),
-                                Vec2::new(3.0, (card.height() - 6.0).max(2.0)),
+                                Pos2::new(card.left() + 1.5, card.top() + 4.0),
+                                Vec2::new(3.0, (card.height() - 8.0).max(2.0)),
                             );
                             painter.rect_filled(bar, CornerRadius::same(2), accent);
 
-                            let tag = match first.source {
-                                "selected" => "已",
-                                "queue" => "抢",
-                                "queue_paused" => "停",
-                                _ => "预",
-                            };
+                            // Highlight active cell selection border if any merged row is selected
+                            if let Some((ar, ad)) = st.active_cell {
+                                if ad == d && (r..=r_end).contains(&ar) {
+                                    painter.rect_stroke(
+                                        card,
+                                        CornerRadius::same(6),
+                                        Stroke::new(2.0_f32, TN::PRIMARY),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+
+                            // Compose auto-wrapped label
                             let label = if entries.len() == 1 {
-                                format!("[{tag}]{}", short_title(&first.course.course_name, 5))
-                            } else if has_conflict {
-                                format!("⚠ {}门冲突", entries.len())
+                                let e = &entries[0];
+                                let base = format!("[{}]{}", source_tag(e.source), e.course.course_name);
+                                if r_end > r {
+                                    let loc = first_location(entries);
+                                    if !loc.is_empty() {
+                                        format!("{base}\n{loc}")
+                                    } else {
+                                        base
+                                    }
+                                } else {
+                                    base
+                                }
+                            } else if conflict_cnt >= 2 {
+                                let names: Vec<&str> = entries.iter().map(|e| e.course.course_name.as_str()).collect();
+                                let preview_names = if names.len() > 2 && r_end == r {
+                                    format!("{} / {}…", names[0], names[1])
+                                } else {
+                                    names.join(" / ")
+                                };
+                                format!("⚠ {conflict_cnt}门冲突\n{preview_names}")
                             } else {
-                                format!("{}门课程", entries.len())
+                                // Multiple courses in same slot, different weeks (no overlap!)
+                                let names: Vec<&str> = entries.iter().map(|e| e.course.course_name.as_str()).collect();
+                                names.join(" / ")
                             };
-                            painter.text(
-                                Pos2::new(card.center().x + 2.0, card.center().y),
-                                Align2::CENTER_CENTER,
-                                label,
-                                FontId::proportional(10.5),
-                                text_fg,
+
+                            // Clipped auto-wrapping text layout (never overflows card bounds!)
+                            let inner_rect = Rect::from_min_max(
+                                Pos2::new(card.left() + 7.5, card.top() + 3.0),
+                                Pos2::new(card.right() - 4.0, card.bottom() - 3.0),
                             );
+                            if inner_rect.width() > 10.0 && inner_rect.height() > 10.0 {
+                                let wrap_w = inner_rect.width().max(18.0);
+                                let font_size = if entries.len() >= 2 && r_end == r {
+                                    9.8_f32
+                                } else {
+                                    10.8_f32
+                                };
+                                let clipped = painter.with_clip_rect(inner_rect);
+                                let galley = clipped.layout(
+                                    label,
+                                    FontId::proportional(font_size),
+                                    text_fg,
+                                    wrap_w,
+                                );
+                                let text_pos = Pos2::new(
+                                    inner_rect.left() + ((inner_rect.width() - galley.size().x) * 0.5).max(0.0),
+                                    inner_rect.top() + ((inner_rect.height() - galley.size().y) * 0.5).max(0.0),
+                                );
+                                clipped.galley(text_pos, galley, text_fg);
+                            }
+
+                            r = r_end + 1;
                         }
                     }
 
@@ -340,72 +456,87 @@ pub fn render_timetable_view(
 
         ui.add_space(6.0);
 
-        // Right: M3 Side Sheet Inspector + Conflict Matrix
+        // Right: Side Sheet Inspector + Conflict Matrix
         ui.allocate_ui(Vec2::new(side_w, total_h), |ui| {
             m3_card(ui, |ui| {
                 if let Some((r, d)) = st.active_cell {
-                    ui.label(
-                        RichText::new(format!("{} 第 {} 节", DAY_NAMES[d + 1], r + 1))
-                            .color(TN::ON_SURFACE_BRIGHT)
-                            .strong(),
-                    );
-                    ui.add_space(6.0);
                     let entries = &cells[r][d];
+                    let conflict_cnt = count_conflicting_courses(entries);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} 第 {} 节", DAY_NAMES[d + 1], r + 1))
+                                .color(TN::ON_SURFACE_BRIGHT)
+                                .strong(),
+                        );
+                        if conflict_cnt >= 3 {
+                            m3_status_pill(ui, &format!("{conflict_cnt}门冲突"), RED_BG, TN::ERROR);
+                        } else if conflict_cnt == 2 {
+                            m3_status_pill(ui, "2门冲突", YELLOW_BG, TN::WARNING);
+                        } else if !entries.is_empty() {
+                            m3_status_pill(ui, "无冲突", GREEN_BG, TN::SUCCESS);
+                        }
+                    });
+                    ui.add_space(6.0);
+
                     if entries.is_empty() {
                         ui.label(RichText::new("该节次空闲，无课程安排。").color(TN::ON_SURFACE_MUTED));
                     } else {
                         let mut conflict_lines = Vec::new();
                         for i in 0..entries.len() {
                             for j in (i + 1)..entries.len() {
-                                if entries[i].course.course_id != entries[j].course.course_id {
-                                    if let Some(ov) = entries[i].slot.overlaps(&entries[j].slot) {
-                                        conflict_lines.push(format!(
-                                            "• 《{}》⇄《{}》\n  {}",
-                                            entries[i].course.display_name(),
-                                            entries[j].course.display_name(),
-                                            ov.describe()
-                                        ));
-                                    }
+                                let overlap_mask = entries[i].combined_week_mask & entries[j].combined_week_mask;
+                                if overlap_mask != 0 {
+                                    conflict_lines.push(format!(
+                                        "• 《{}》⇄《{}》\n  重叠周次：{}",
+                                        entries[i].course.display_name(),
+                                        entries[j].course.display_name(),
+                                        format_week_mask(overlap_mask)
+                                    ));
                                 }
                             }
                         }
                         if !conflict_lines.is_empty() {
-                            m3_tinted_card(ui, TN::ERROR_CONTAINER, TN::ERROR, |ui| {
-                                ui.label(
-                                    RichText::new(format!("⚠ 时间冲突：\n{}", conflict_lines.join("\n")))
-                                        .color(TN::ERROR)
-                                        .size(12.0),
+                            let (warn_bg, warn_fg) = if conflict_cnt >= 3 {
+                                (RED_BG, TN::ERROR)
+                            } else {
+                                (YELLOW_BG, TN::WARNING)
+                            };
+                            m3_tinted_card(ui, warn_bg, warn_fg, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("⚠ 时间冲突：\n{}", conflict_lines.join("\n")))
+                                            .color(warn_fg)
+                                            .size(12.0),
+                                    )
+                                    .wrap(),
                                 );
                             });
                             ui.add_space(6.0);
                         }
-                        egui::ScrollArea::vertical().id_salt("cell_insp").max_height(190.0).show(ui, |ui| {
+
+                        egui::ScrollArea::vertical().id_salt("cell_insp").max_height(210.0).show(ui, |ui| {
                             for e in entries {
-                                let ckey = if !e.course.course_code.is_empty() {
-                                    &e.course.course_code
-                                } else if !e.course.course_name.is_empty() {
-                                    &e.course.course_name
-                                } else {
-                                    &e.course.course_id
-                                };
-                                let (pbg, pfg) = course_card_colors(ckey);
                                 let (badge, bg, fg) = match e.source {
-                                    "selected" => ("已选", pbg, pfg),
-                                    "queue" => ("清单(启用)", pbg, pfg),
+                                    "selected" => ("已选", GREEN_BG, GREEN_FG),
+                                    "queue" => ("清单(启用)", GREEN_BG, TN::SUCCESS),
                                     "queue_paused" => ("清单(暂停)", TN::SURFACE_HIGH, TN::ON_SURFACE_MUTED),
                                     _ => ("搜索预览", TN::SECONDARY_CONTAINER, TN::SECONDARY),
                                 };
+                                let combined_wk = format_week_mask(e.combined_week_mask);
+                                let loc = e
+                                    .slots
+                                    .iter()
+                                    .find(|s| !s.location.is_empty())
+                                    .map(|s| s.location.as_str())
+                                    .unwrap_or("");
                                 egui::Frame::new()
                                     .fill(TN::SURFACE_HIGH)
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        eframe::egui::Color32::from_rgba_unmultiplied(pfg.r(), pfg.g(), pfg.b(), 70),
-                                    ))
+                                    .stroke(Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             m3_status_pill(ui, badge, bg, fg);
                                             ui.label(
                                                 RichText::new(e.course.display_name())
@@ -414,10 +545,18 @@ pub fn render_timetable_view(
                                                     .strong(),
                                             );
                                         });
-                                        ui.label(
-                                            RichText::new(format!("{} · {}", e.course.teacher, e.slot.short_desc()))
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} · {}{}",
+                                                    if e.course.teacher.is_empty() { "教师待定" } else { &e.course.teacher },
+                                                    combined_wk,
+                                                    if loc.is_empty() { String::new() } else { format!(" · {loc}") }
+                                                ))
                                                 .color(TN::ON_SURFACE_VARIANT)
                                                 .size(11.5),
+                                            )
+                                            .wrap(),
                                         );
                                         if e.source == "queue" {
                                             if m3_outlined_button(ui, "暂停抢课").clicked() {
@@ -440,7 +579,11 @@ pub fn render_timetable_view(
                     }
                 } else {
                     ui.label(RichText::new("时段详情").color(TN::ON_SURFACE_BRIGHT).strong());
-                    ui.label(RichText::new("点击左侧任意课表格子，查看课程与精确冲突周/节次。").color(TN::ON_SURFACE_MUTED).size(12.5));
+                    ui.label(
+                        RichText::new("点击左侧任意课表格子，查看课程与精确冲突周/节次。")
+                            .color(TN::ON_SURFACE_MUTED)
+                            .size(12.5),
+                    );
                 }
             });
 
@@ -451,7 +594,7 @@ pub fn render_timetable_view(
             m3_card(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "冲突矩阵总览（已选 {} | 互冲 {} 对 | 组 {}）",
+                        "冲突矩阵（已选 {} | 互冲 {} 对 | 组 {}）",
                         report.selected_conflict_count(),
                         report.total_pairs(),
                         report.groups.len()
@@ -467,10 +610,13 @@ pub fn render_timetable_view(
                         if let Some(sum) = report.per_course.get(&it.course.course_id) {
                             for d in &sum.selected_conflicts {
                                 has_any = true;
-                                ui.label(
-                                    RichText::new(format!("[已选冲突] {} ⇄ {}", it.course.display_name(), d.course_b_name))
-                                        .color(TN::ERROR)
-                                        .size(12.0),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("[已选冲突] {} ⇄ {}", it.course.display_name(), d.course_b_name))
+                                            .color(TN::ERROR)
+                                            .size(12.0),
+                                    )
+                                    .wrap(),
                                 );
                             }
                         }
@@ -482,10 +628,13 @@ pub fn render_timetable_view(
                         } else {
                             d.overlaps.iter().map(|o| o.describe()).collect::<Vec<_>>().join("；")
                         };
-                        ui.label(
-                            RichText::new(format!("[清单互冲] {} ⇄ {}\n  {ov_txt}", d.course_a_name, d.course_b_name))
-                                .color(TN::WARNING)
-                                .size(12.0),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("[清单互冲] {} ⇄ {}\n  {ov_txt}", d.course_a_name, d.course_b_name))
+                                    .color(TN::WARNING)
+                                    .size(12.0),
+                            )
+                            .wrap(),
                         );
                     }
                     if !has_any {
