@@ -1,0 +1,959 @@
+//! Async reqwest HTTP client for JLU icourses.jlu.edu.cn with urlmaps & Token login.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use chrono::NaiveDateTime;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use serde_json::{json, Value};
+use tokio::sync::RwLock;
+
+use crate::core::crypto::{encrypt_password, extract_aes_key, extract_default_batch_json};
+use crate::models::{AttemptResult, BatchInfo, Course, GrabChannel, StudentInfo};
+
+pub const DEFAULT_BASE_URL: &str = "https://icourses.jlu.edu.cn";
+const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+static URLMAPS_BLOCK_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?s)urlmaps\s*=\s*(\{[^}]+\})").unwrap());
+static URLMAPS_PAIR_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"["']?(/[a-zA-Z0-9_/\-]+)["']?\s*:\s*["'](/[a-zA-Z0-9_/\-]+)["']"#).unwrap()
+});
+
+pub fn parse_urlmaps(html: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(caps) = URLMAPS_BLOCK_RE.captures(html) else {
+        return map;
+    };
+    let block = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    for pair in URLMAPS_PAIR_RE.captures_iter(block) {
+        if let (Some(k), Some(v)) = (pair.get(1), pair.get(2)) {
+            map.insert(k.as_str().to_string(), v.as_str().to_string());
+        }
+    }
+    map
+}
+
+pub fn parse_course_rows(rows: &[Value], default_type: &str) -> Vec<Course> {
+    let mut out = Vec::new();
+    for row in rows {
+        if !row.is_object() {
+            continue;
+        }
+        if let Some(tc_arr) = row.get("tcList").and_then(|v| v.as_array()) {
+            if !tc_arr.is_empty() {
+                for tc in tc_arr {
+                    if tc.is_object() {
+                        out.push(Course::from_jlu_json(tc, Some(row), default_type));
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(Course::from_jlu_json(row, None, default_type));
+    }
+    out
+}
+
+fn parse_server_time_ms(val: &Value) -> Option<f64> {
+    match val {
+        Value::Number(n) => {
+            let num = n.as_f64()?;
+            Some(if num > 1e12 { num } else { num * 1000.0 })
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if t.chars().all(|c| c.is_ascii_digit()) {
+                let num = t.parse::<f64>().ok()?;
+                return Some(if num > 1e12 { num } else { num * 1000.0 });
+            }
+            for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"] {
+                if let Ok(naive) = NaiveDateTime::parse_from_str(t, fmt) {
+                    if let Some(local_dt) = naive.and_local_timezone(chrono::Local).single() {
+                        return Some(local_dt.timestamp_millis() as f64);
+                    }
+                    return Some(naive.and_utc().timestamp_millis() as f64);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn now_epoch_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+#[async_trait]
+pub trait CourseApiClient: Send + Sync {
+    fn is_demo(&self) -> bool {
+        false
+    }
+    async fn fetch_captcha(&self) -> Result<(String, String), String>;
+    async fn login(&self, username: &str, password: &str, captcha: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String>;
+    async fn login_with_token(&self, token: &str, cookie: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String>;
+    async fn set_batch(&self, batch: &BatchInfo) -> Result<(), String>;
+    async fn sync_server_time(&self) -> Result<f64, String>;
+    async fn search_courses(
+        &self,
+        teaching_class_type: &str,
+        page: usize,
+        page_size: usize,
+        keyword: &str,
+        campus: &str,
+        only_available: bool,
+        only_no_conflict: bool,
+    ) -> Result<(Vec<Course>, usize), String>;
+    async fn get_selected_courses(&self) -> Result<Vec<Course>, String>;
+    async fn get_server_favorites(&self) -> Result<Vec<Course>, String>;
+    async fn add_server_favorite(&self, course: &Course) -> Result<(bool, String), String>;
+    async fn remove_server_favorite(&self, course: &Course) -> Result<(bool, String), String>;
+    async fn select_course_once(&self, course: &Course, channel: GrabChannel, confirm: bool) -> AttemptResult;
+    async fn drop_course(&self, course: &Course) -> Result<(bool, String), String>;
+    async fn refresh_course_secrets(&self, courses: &[Course]) -> Result<HashMap<String, Course>, String>;
+    async fn check_alive(&self) -> bool;
+}
+
+struct SessionState {
+    uuid: String,
+    aes_key: String,
+    default_batch_id: String,
+    token: String,
+    custom_cookie: String,
+    current_batch: Option<BatchInfo>,
+    urlmaps: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+pub struct JluApiClient {
+    base_url: String,
+    http: reqwest::Client,
+    state: Arc<RwLock<SessionState>>,
+}
+
+impl JluApiClient {
+    pub fn new(base_url: &str, verify_ssl: bool) -> Self {
+        let http = reqwest::Client::builder()
+            .cookie_store(true)
+            .danger_accept_invalid_certs(!verify_ssl)
+            .timeout(Duration::from_secs(8))
+            .pool_max_idle_per_host(64)
+            .user_agent(DEFAULT_UA)
+            .build()
+            .expect("failed to build reqwest client");
+
+        let mut urlmaps = HashMap::new();
+        urlmaps.insert("/elective/clazz/list".to_string(), "/elective/jlu/clazz/list".to_string());
+
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            http,
+            state: Arc::new(RwLock::new(SessionState {
+                uuid: String::new(),
+                aes_key: String::new(),
+                default_batch_id: String::new(),
+                token: String::new(),
+                custom_cookie: String::new(),
+                current_batch: None,
+                urlmaps,
+            })),
+        }
+    }
+
+    async fn build_headers(&self, referer: Option<String>, include_batch: bool) -> HeaderMap {
+        let st = self.state.read().await;
+        let mut h = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_static("application/json, text/plain, */*").to_str() {
+            let _ = v;
+        }
+        h.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+        h.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_UA));
+        if let Ok(ov) = HeaderValue::from_str(&self.base_url) {
+            h.insert(ORIGIN, ov);
+        }
+        let ref_url = referer.unwrap_or_else(|| format!("{}/xsxk/profile/index.html", self.base_url));
+        if let Ok(rv) = HeaderValue::from_str(&ref_url) {
+            h.insert(REFERER, rv);
+        }
+        if !st.token.is_empty() {
+            if let Ok(av) = HeaderValue::from_str(&st.token) {
+                h.insert(AUTHORIZATION, av);
+            }
+        }
+        if include_batch {
+            if let Some(ref b) = st.current_batch {
+                if !b.batch_id.is_empty() {
+                    if let Ok(bv) = HeaderValue::from_str(&b.batch_id) {
+                        h.insert("batchId", bv);
+                    }
+                }
+            }
+        }
+        if !st.custom_cookie.is_empty() {
+            if let Ok(cv) = HeaderValue::from_str(&st.custom_cookie) {
+                h.insert(COOKIE, cv);
+            }
+        }
+        h
+    }
+
+    async fn grab_referer(&self) -> String {
+        let st = self.state.read().await;
+        if let Some(ref b) = st.current_batch {
+            if !b.batch_id.is_empty() {
+                return format!("{}/xsxk/elective/grablessons?batchId={}", self.base_url, b.batch_id);
+            }
+        }
+        format!("{}/xsxk/profile/index.html", self.base_url)
+    }
+
+    async fn resolve_url(&self, logical_path: &str) -> String {
+        let st = self.state.read().await;
+        let mapped = st
+            .urlmaps
+            .get(logical_path)
+            .map(|s| s.as_str())
+            .unwrap_or(logical_path);
+        let slash = if mapped.starts_with('/') { "" } else { "/" };
+        format!("{}/xsxk{slash}{mapped}", self.base_url)
+    }
+
+    async fn ensure_profile_metadata(&self) -> Result<(), String> {
+        let url = format!("{}/xsxk/profile/index.html", self.base_url);
+        let headers = self.build_headers(None, false).await;
+        let html = self
+            .http
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("连接选课登录页失败: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("读取登录页失败: {e}"))?;
+        let mut st = self.state.write().await;
+        if let Ok(k) = extract_aes_key(&html) {
+            st.aes_key = k;
+        }
+        if let Some(bj) = extract_default_batch_json(&html) {
+            if let Ok(v) = serde_json::from_str::<Value>(&bj) {
+                if let Some(code) = v.get("code").and_then(|c| c.as_str()) {
+                    st.default_batch_id = code.to_string();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_json(text: &str, action: &str) -> Result<Value, String> {
+        if text.trim_start().starts_with('<') {
+            return Err(format!("{action}失败：服务器返回 HTML 页面（可能登录态已过期或服务维护）"));
+        }
+        serde_json::from_str::<Value>(text).map_err(|e| format!("{action}失败：非合法 JSON ({e})"))
+    }
+
+    fn parse_student_and_batches(payload: &Value) -> (StudentInfo, Vec<BatchInfo>) {
+        let student_val = payload.get("student").cloned().unwrap_or(Value::Null);
+        let student = StudentInfo::from_jlu_json(&student_val);
+        let mut batches = Vec::new();
+        for key in ["electiveBatchList", "expElectiveBatchList"] {
+            if let Some(arr) = student_val.get(key).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if item.is_object() {
+                        batches.push(BatchInfo::from_jlu_json(item));
+                    }
+                }
+            }
+        }
+        (student, batches)
+    }
+
+    fn code_of(v: &Value) -> i64 {
+        v.get("code")
+            .and_then(|c| c.as_i64().or_else(|| c.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(0)
+    }
+}
+
+#[async_trait]
+impl CourseApiClient for JluApiClient {
+    async fn fetch_captcha(&self) -> Result<(String, String), String> {
+        let _ = self.ensure_profile_metadata().await;
+        let headers = self.build_headers(None, false).await;
+        let url = format!("{}/xsxk/auth/captcha", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&Vec::<(&str, &str)>::new())
+            .send()
+            .await
+            .map_err(|e| format!("获取验证码请求失败: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("获取验证码失败（HTTP {}）", status.as_u16()));
+        }
+        let v = Self::parse_json(&text, "获取验证码")?;
+        let data = v.get("data").unwrap_or(&Value::Null);
+        let uuid = data.get("uuid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let raw_img = data.get("captcha").and_then(|x| x.as_str()).unwrap_or("");
+        let img = raw_img.split_once(',').map(|(_, b)| b).unwrap_or(raw_img).to_string();
+        if img.is_empty() {
+            return Err("服务器未返回验证码图片".to_string());
+        }
+        self.state.write().await.uuid = uuid.clone();
+        Ok((uuid, img))
+    }
+
+    async fn login(&self, username: &str, password: &str, captcha: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> {
+        if self.state.read().await.aes_key.is_empty() {
+            self.ensure_profile_metadata().await?;
+        }
+        let (aes_key, uuid) = {
+            let st = self.state.read().await;
+            (st.aes_key.clone(), st.uuid.clone())
+        };
+        if aes_key.is_empty() {
+            return Err("无法提取 AES 密钥，请改用「浏览器辅助登录 (Token 导入)」".to_string());
+        }
+        let enc_pwd = encrypt_password(password, &aes_key)?;
+        let headers = self.build_headers(None, false).await;
+        let url = format!("{}/xsxk/auth/login", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&[
+                ("loginname", username.trim()),
+                ("password", enc_pwd.as_str()),
+                ("captcha", captcha.trim()),
+                ("uuid", uuid.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("登录请求失败: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("登录失败（HTTP {}）", status.as_u16()));
+        }
+        let v = Self::parse_json(&text, "登录")?;
+        if Self::code_of(&v) != 200 || v.get("data").is_none() {
+            let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("登录失败");
+            return Err(msg.to_string());
+        }
+        let payload = &v["data"];
+        let token = payload.get("token").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        self.state.write().await.token = token;
+        Ok(Self::parse_student_and_batches(payload))
+    }
+
+    async fn login_with_token(&self, token: &str, cookie: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> {
+        let mut cleaned = token.trim().to_string();
+        if cleaned.to_lowercase().starts_with("bearer ") {
+            cleaned = cleaned[7..].trim().to_string();
+        }
+        if cleaned.is_empty() {
+            return Err("Token 不能为空".to_string());
+        }
+        {
+            let mut st = self.state.write().await;
+            st.token = cleaned;
+            st.custom_cookie = cookie.trim().to_string();
+        }
+        let _ = self.ensure_profile_metadata().await;
+
+        let default_bid = self.state.read().await.default_batch_id.clone();
+        let mut candidates = vec![String::new()];
+        if !default_bid.is_empty() {
+            candidates.insert(0, default_bid);
+        }
+
+        let mut last_err = "Token 验证失败".to_string();
+        for bid in candidates {
+            let headers = self.build_headers(None, false).await;
+            let url = format!("{}/xsxk/elective/user", self.base_url);
+            let form_data: Vec<(&str, &str)> = if bid.is_empty() {
+                vec![]
+            } else {
+                vec![("batchId", bid.as_str())]
+            };
+            let resp = match self.http.post(&url).headers(headers).form(&form_data).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                last_err = format!("HTTP {}", status.as_u16());
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                last_err = "返回非 JSON 内容（Token 可能已失效）".to_string();
+                continue;
+            };
+            if Self::code_of(&v) == 200 {
+                if let Some(payload) = v.get("data") {
+                    if payload.is_object() {
+                        return Ok(Self::parse_student_and_batches(payload));
+                    }
+                }
+            }
+            if let Some(m) = v.get("msg").and_then(|x| x.as_str()) {
+                last_err = m.to_string();
+            }
+        }
+        self.state.write().await.token.clear();
+        Err(format!("Token 登录失败：{last_err}"))
+    }
+
+    async fn set_batch(&self, batch: &BatchInfo) -> Result<(), String> {
+        let headers = self.build_headers(None, false).await;
+        let url = format!("{}/xsxk/elective/user", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&[("batchId", batch.batch_id.as_str())])
+            .send()
+            .await
+            .map_err(|e| format!("设置选课批次失败: {e}"))?;
+        let text = resp.text().await.unwrap_or_default();
+        let v = Self::parse_json(&text, "设置选课批次")?;
+        if Self::code_of(&v) != 200 {
+            let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("设置批次失败");
+            return Err(msg.to_string());
+        }
+        self.state.write().await.current_batch = Some(batch.clone());
+
+        let grab_url = format!("{}/xsxk/elective/grablessons?batchId={}", self.base_url, batch.batch_id);
+        let headers2 = self.build_headers(None, true).await;
+        if let Ok(r) = self.http.get(&grab_url).headers(headers2).send().await {
+            if let Ok(html) = r.text().await {
+                let extracted = parse_urlmaps(&html);
+                if !extracted.is_empty() {
+                    self.state.write().await.urlmaps.extend(extracted);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_server_time(&self) -> Result<f64, String> {
+        let ref_url = self.grab_referer().await;
+        let headers = self.build_headers(Some(ref_url), false).await;
+        let url = format!("{}/xsxk/web/now", self.base_url);
+        let t0 = now_epoch_ms();
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&Vec::<(&str, &str)>::new())
+            .send()
+            .await
+            .map_err(|e| format!("同步服务器时间失败: {e}"))?;
+        let text = resp.text().await.unwrap_or_default();
+        let t1 = now_epoch_ms();
+        let v = Self::parse_json(&text, "同步服务器时间")?;
+        let raw_t = v
+            .get("data")
+            .and_then(|d| d.get("currentTime"))
+            .ok_or_else(|| "服务器未返回时间字段".to_string())?;
+        let server_ms = parse_server_time_ms(raw_t).ok_or_else(|| "服务器时间格式无法解析".to_string())?;
+        Ok(server_ms - (t0 + t1) / 2.0)
+    }
+
+    async fn search_courses(
+        &self,
+        teaching_class_type: &str,
+        page: usize,
+        page_size: usize,
+        keyword: &str,
+        campus: &str,
+        only_available: bool,
+        only_no_conflict: bool,
+    ) -> Result<(Vec<Course>, usize), String> {
+        let mut payload = json!({
+            "teachingClassType": teaching_class_type,
+            "pageNumber": page,
+            "pageSize": page_size,
+            "orderBy": ""
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if !keyword.trim().is_empty() {
+                obj.insert("KEY".into(), Value::String(keyword.trim().to_string()));
+            }
+            if teaching_class_type != "ALLKC" && !campus.trim().is_empty() {
+                obj.insert("campus".into(), Value::String(campus.trim().to_string()));
+            }
+            if only_available {
+                obj.insert("SFYM".into(), Value::String("0".into()));
+            }
+            if only_no_conflict {
+                obj.insert("SFCT".into(), Value::String("0".into()));
+            }
+        }
+
+        let primary_url = self.resolve_url("/elective/clazz/list").await;
+        let ref_url = self.grab_referer().await;
+        let headers = self.build_headers(Some(ref_url.clone()), true).await;
+        let mut resp = self
+            .http
+            .post(&primary_url)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("查询课程失败: {e}"))?;
+
+        if resp.status().as_u16() == 404 && primary_url.contains("/elective/jlu/clazz/list") {
+            let fallback_url = format!("{}/xsxk/elective/clazz/list", self.base_url);
+            let h2 = self.build_headers(Some(ref_url), true).await;
+            resp = self
+                .http
+                .post(&fallback_url)
+                .headers(h2)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("查询课程(回退)失败: {e}"))?;
+            if resp.status().is_success() {
+                self.state
+                    .write()
+                    .await
+                    .urlmaps
+                    .insert("/elective/clazz/list".into(), "/elective/clazz/list".into());
+            }
+        }
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("查询课程失败（HTTP {}）", status.as_u16()));
+        }
+        let v = Self::parse_json(&text, "查询课程")?;
+        if Self::code_of(&v) != 200 {
+            return Err(v.get("msg").and_then(|x| x.as_str()).unwrap_or("查询失败").to_string());
+        }
+        let data = v.get("data").unwrap_or(&Value::Null);
+        let rows = data.get("rows").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
+        let total = data
+            .get("total")
+            .and_then(|x| x.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(rows.len());
+        Ok((parse_course_rows(rows, teaching_class_type), total))
+    }
+
+    async fn get_selected_courses(&self) -> Result<Vec<Course>, String> {
+        let headers = self.build_headers(Some(self.grab_referer().await), true).await;
+        let url = format!("{}/xsxk/elective/select", self.base_url);
+        let text = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&Vec::<(&str, &str)>::new())
+            .send()
+            .await
+            .map_err(|e| format!("读取已选课程失败: {e}"))?
+            .text()
+            .await
+            .unwrap_or_default();
+        let v = Self::parse_json(&text, "读取已选课程")?;
+        if Self::code_of(&v) != 200 {
+            return Err(v.get("msg").and_then(|x| x.as_str()).unwrap_or("读取失败").to_string());
+        }
+        let rows = v.get("data").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
+        let mut courses = parse_course_rows(rows, "");
+        for c in &mut courses {
+            c.is_selected = true;
+        }
+        Ok(courses)
+    }
+
+    async fn get_server_favorites(&self) -> Result<Vec<Course>, String> {
+        let headers = self.build_headers(Some(self.grab_referer().await), true).await;
+        let url = format!("{}/xsxk/sc/clazz/list", self.base_url);
+        let text = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&Vec::<(&str, &str)>::new())
+            .send()
+            .await
+            .map_err(|e| format!("读取官网收藏失败: {e}"))?
+            .text()
+            .await
+            .unwrap_or_default();
+        let v = Self::parse_json(&text, "读取官网收藏")?;
+        if Self::code_of(&v) != 200 {
+            return Err(v.get("msg").and_then(|x| x.as_str()).unwrap_or("读取失败").to_string());
+        }
+        let rows = v.get("data").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
+        let mut courses = parse_course_rows(rows, "");
+        for c in &mut courses {
+            c.is_favorited = true;
+        }
+        Ok(courses)
+    }
+
+    async fn add_server_favorite(&self, course: &Course) -> Result<(bool, String), String> {
+        let headers = self.build_headers(Some(self.grab_referer().await), true).await;
+        let url = format!("{}/xsxk/sc/clazz/add", self.base_url);
+        let ctype = if course.teaching_class_type.is_empty() { "XGKC" } else { &course.teaching_class_type };
+        let mut form = vec![
+            ("clazzId", course.course_id.as_str()),
+            ("secretVal", course.secret_val.as_str()),
+            ("clazzType", ctype),
+        ];
+        if !course.test_clazz_id.is_empty() {
+            form.push(("testClazzId", course.test_clazz_id.as_str()));
+        }
+        let text = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| format!("收藏请求失败: {e}"))?
+            .text()
+            .await
+            .unwrap_or_default();
+        let v = Self::parse_json(&text, "收藏")?;
+        let ok = Self::code_of(&v) == 200;
+        let msg = v
+            .get("msg")
+            .and_then(|x| x.as_str())
+            .unwrap_or(if ok { "收藏成功" } else { "收藏失败" })
+            .to_string();
+        Ok((ok, msg))
+    }
+
+    async fn remove_server_favorite(&self, course: &Course) -> Result<(bool, String), String> {
+        let headers = self.build_headers(Some(self.grab_referer().await), true).await;
+        let url = format!("{}/xsxk/sc/clazz/del", self.base_url);
+        let ctype = if course.teaching_class_type.is_empty() { "XGKC" } else { &course.teaching_class_type };
+        let text = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&[
+                ("clazzId", course.course_id.as_str()),
+                ("secretVal", course.secret_val.as_str()),
+                ("clazzType", ctype),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("取消收藏失败: {e}"))?
+            .text()
+            .await
+            .unwrap_or_default();
+        let v = Self::parse_json(&text, "取消收藏")?;
+        let ok = Self::code_of(&v) == 200;
+        let msg = v
+            .get("msg")
+            .and_then(|x| x.as_str())
+            .unwrap_or(if ok { "已取消收藏" } else { "取消失败" })
+            .to_string();
+        Ok((ok, msg))
+    }
+
+    async fn select_course_once(&self, course: &Course, channel: GrabChannel, confirm: bool) -> AttemptResult {
+        let use_fav = matches!(channel, GrabChannel::Favorite)
+            || (matches!(channel, GrabChannel::Auto) && course.is_favorited);
+        let url = if use_fav {
+            format!("{}/xsxk/sc/clazz/addxk", self.base_url)
+        } else {
+            self.resolve_url("/elective/clazz/add").await
+        };
+        let ctype = if course.teaching_class_type.is_empty() { "XGKC" } else { &course.teaching_class_type };
+        let mut form: Vec<(&str, &str)> = vec![
+            ("clazzType", ctype),
+            ("clazzId", &course.course_id),
+            ("secretVal", &course.secret_val),
+        ];
+        if !course.test_clazz_id.is_empty() {
+            form.push(("testClazzId", &course.test_clazz_id));
+        }
+        if confirm && !use_fav {
+            form.push(("isConfirm", "1"));
+        }
+        let is_pre_batch = {
+            let st = self.state.read().await;
+            st.current_batch
+                .as_ref()
+                .map(|b| b.type_code == "01")
+                .unwrap_or(false)
+        };
+        if !use_fav && is_pre_batch {
+            form.push(("chooseVolunteer", "1"));
+        }
+
+        let headers = self.build_headers(Some(self.grab_referer().await), true).await;
+        match self.http.post(&url).headers(headers).form(&form).send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|&n| n > 0.0);
+                let body = resp.text().await.unwrap_or_default();
+                AttemptResult {
+                    status_code: Some(status),
+                    body,
+                    error: None,
+                    retry_after_sec: retry_after,
+                }
+            }
+            Err(e) => AttemptResult {
+                status_code: None,
+                body: String::new(),
+                error: Some(e.to_string()),
+                retry_after_sec: None,
+            },
+        }
+    }
+
+    async fn drop_course(&self, course: &Course) -> Result<(bool, String), String> {
+        let url = self.resolve_url("/elective/clazz/del").await;
+        let headers = self.build_headers(Some(self.grab_referer().await), true).await;
+        let ctype = if course.teaching_class_type.is_empty() { "XGKC" } else { &course.teaching_class_type };
+        let text = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&[
+                ("clazzType", ctype),
+                ("clazzId", course.course_id.as_str()),
+                ("secretVal", course.secret_val.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("退课请求失败: {e}"))?
+            .text()
+            .await
+            .unwrap_or_default();
+        let v = Self::parse_json(&text, "退课")?;
+        let ok = Self::code_of(&v) == 200;
+        let msg = v
+            .get("msg")
+            .and_then(|x| x.as_str())
+            .unwrap_or(if ok { "退课成功" } else { "退课失败" })
+            .to_string();
+        Ok((ok, msg))
+    }
+
+    async fn refresh_course_secrets(&self, courses: &[Course]) -> Result<HashMap<String, Course>, String> {
+        let mut out = HashMap::new();
+        let fav_map: HashMap<String, Course> = self
+            .get_server_favorites()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.course_id.clone(), c))
+            .collect();
+        let mut cache: HashMap<(String, String), Vec<Course>> = HashMap::new();
+
+        for c in courses {
+            if let Some(f) = fav_map.get(&c.course_id) {
+                out.insert(c.course_id.clone(), f.clone());
+                continue;
+            }
+            let ctype = if c.teaching_class_type.is_empty() {
+                "ALLKC".to_string()
+            } else {
+                c.teaching_class_type.clone()
+            };
+            let kw = if !c.course_code.is_empty() {
+                c.course_code.clone()
+            } else {
+                c.course_name.clone()
+            };
+            if kw.is_empty() {
+                continue;
+            }
+            let key = (ctype.clone(), kw.clone());
+            let list = if let Some(cached) = cache.get(&key) {
+                cached
+            } else {
+                let found = self
+                    .search_courses(&ctype, 1, 50, &kw, "", false, false)
+                    .await
+                    .map(|(cs, _)| cs)
+                    .unwrap_or_default();
+                cache.insert(key.clone(), found);
+                cache.get(&key).unwrap()
+            };
+            if let Some(hit) = list.iter().find(|x| x.course_id == c.course_id) {
+                out.insert(c.course_id.clone(), hit.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn check_alive(&self) -> bool {
+        let headers = self.build_headers(Some(self.grab_referer().await), true).await;
+        let url = format!("{}/xsxk/sc/clazz/list", self.base_url);
+        let Ok(resp) = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&Vec::<(&str, &str)>::new())
+            .send()
+            .await
+        else {
+            return true;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if text.trim_start().starts_with('<') {
+            return false;
+        }
+        match serde_json::from_str::<Value>(&text) {
+            Ok(v) => !matches!(Self::code_of(&v), 401..=403),
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (ctype, body) = if path.starts_with("/xsxk/profile/index.html") {
+                        (
+                            "text/html",
+                            r#"<script>loginVue.loginForm.aesKey = "MWMqg2tPcDkxcm11"; var batch = {"code":"B1"};</script>"#.to_string(),
+                        )
+                    } else if path.starts_with("/xsxk/elective/user") {
+                        (
+                            "application/json",
+                            json!({
+                                "code": 200,
+                                "data": {
+                                    "student": {
+                                        "XH": "20240001",
+                                        "XM": "测试同学",
+                                        "YXMC": "软件学院",
+                                        "electiveBatchList": [
+                                            {"code":"B1","name":"正选批次","canSelect":"1","typeCode":"02"}
+                                        ]
+                                    }
+                                }
+                            }).to_string(),
+                        )
+                    } else if path.starts_with("/xsxk/elective/grablessons") {
+                        (
+                            "text/html",
+                            r#"urlmaps = {"/elective/clazz/list": "/elective/custom/list", "/elective/clazz/add": "/elective/custom/add"};"#.to_string(),
+                        )
+                    } else if path.starts_with("/xsxk/elective/custom/list") {
+                        (
+                            "application/json",
+                            json!({
+                                "code": 200,
+                                "data": {
+                                    "total": 2,
+                                    "rows": [
+                                        {
+                                            "KCH": "9001",
+                                            "KCM": "嵌套课程",
+                                            "XF": 2,
+                                            "tcList": [{
+                                                "JXBID": "J1", "KXH": "01", "SKJS": "张老师",
+                                                "KRL": 50, "YXRS": 40, "secretVal": "sec1",
+                                                "YPSJDD": "1-16周 星期二 第5-6节 逸夫楼101"
+                                            }]
+                                        },
+                                        {
+                                            "JXBID": "J2", "KCH": "9002", "KCM": "扁平课程",
+                                            "KXH": "02", "SKJS": "李老师", "KRL": 60, "YXRS": 60,
+                                            "secretVal": "sec2", "YPSJDD": "1-16周 星期四 第3-4节 经信楼202"
+                                        }
+                                    ]
+                                }
+                            }).to_string(),
+                        )
+                    } else if path.starts_with("/xsxk/elective/custom/add") {
+                        ("application/json", json!({"code": 200, "msg": "直选成功"}).to_string())
+                    } else if path.starts_with("/xsxk/sc/clazz/addxk") {
+                        ("application/json", json!({"code": 200, "msg": "收藏通道成功"}).to_string())
+                    } else if path.starts_with("/xsxk/web/now") {
+                        ("application/json", json!({"code": 200, "data": {"currentTime": "2026-12-30 09:00:00"}}).to_string())
+                    } else {
+                        ("application/json", json!({"code": 404, "msg": "not found"}).to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn test_token_urlmaps_search_and_channels() {
+        let base = spawn_mock_server().await;
+        let client = JluApiClient::new(&base, false);
+        let (st, batches) = client.login_with_token("tok123", "").await.unwrap();
+        assert_eq!(st.student_id, "20240001");
+        assert_eq!(batches.len(), 1);
+
+        client.set_batch(&batches[0]).await.unwrap();
+        let (courses, total) = client.search_courses("XGKC", 1, 30, "课程", "", false, false).await.unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(courses.len(), 2);
+        assert_eq!(courses[0].course_id, "J1");
+        assert!(courses[1].is_full());
+
+        let r1 = client.select_course_once(&courses[0], GrabChannel::Direct, false).await;
+        assert!(r1.body.contains("直选成功"));
+        let r2 = client.select_course_once(&courses[1], GrabChannel::Favorite, false).await;
+        assert!(r2.body.contains("收藏通道成功"));
+        let _offset = client.sync_server_time().await.unwrap();
+    }
+}
