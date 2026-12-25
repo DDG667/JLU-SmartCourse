@@ -284,6 +284,59 @@ impl Course {
         course_type_label(&self.teaching_class_type)
     }
 
+    pub fn course_group(&self) -> CourseGroup {
+        match self.teaching_class_type.as_str() {
+            "MYLKC" => return CourseGroup::Meiyu,
+            "SZXZBXK" => return CourseGroup::Sizheng,
+            "TSJYFHXKC" => return CourseGroup::NonTongshi,
+            "TSJYHXKC" => return CourseGroup::Tongshi,
+            _ => {}
+        }
+
+        let meta = format!("{} {}", self.course_nature, self.course_category);
+        let code_lc = self.course_code.trim().to_ascii_lowercase();
+
+        if meta.contains("美育")
+            || meta.contains("艺术")
+            || meta.contains("审美")
+            || code_lc.starts_with("my")
+        {
+            CourseGroup::Meiyu
+        } else if meta.contains("思政") || meta.contains("思想政治") || code_lc.starts_with("sz")
+        {
+            CourseGroup::Sizheng
+        } else if meta.contains("非核心") || meta.contains("非通识") {
+            CourseGroup::NonTongshi
+        } else if meta.contains("通识核心")
+            || meta.contains("通识教育核心")
+            || meta.contains("通识")
+            || code_lc.starts_with("ts")
+        {
+            CourseGroup::Tongshi
+        } else if meta.contains("必修") {
+            CourseGroup::Required
+        } else if matches!(
+            self.teaching_class_type.as_str(),
+            "XGKC" | "DYKZKC" | "FAWKC"
+        ) || meta.contains("公选")
+            || meta.contains("校选")
+            || meta.contains("通选")
+            || meta.contains("选修")
+            || meta.contains("任选")
+        {
+            CourseGroup::NonTongshi
+        } else if matches!(
+            self.teaching_class_type.as_str(),
+            "TJKC" | "FANKC" | "TYKC" | "CXKC"
+        ) {
+            CourseGroup::Required
+        } else if !self.course_category.trim().is_empty() {
+            CourseGroup::NonTongshi
+        } else {
+            CourseGroup::Other
+        }
+    }
+
     /// Construct a Course from either a flat JLU row or a nested `tcList` item + parent row.
     pub fn from_jlu_json(row: &Value, parent: Option<&Value>, default_type: &str) -> Self {
         let pick_str = |keys: &[&str]| -> String {
@@ -362,8 +415,17 @@ impl Course {
             teacher: pick_str(&["SKJS", "teacherName"]),
             campus: pick_str(&["XQ", "XQMC", "campusName"]),
             credits: val_to_f32(pick_val(&["XF", "credit"]), 0.0),
-            course_nature: pick_str(&["KCXZ", "KCXZMC"]),
-            course_category: pick_str(&["KCLB", "KCLBMC", "XGXKLB"]),
+            course_nature: pick_str(&["KCXZ", "KCXZMC", "KCXZ_DISPLAY", "courseNature"]),
+            course_category: pick_str(&[
+                "KCLB",
+                "KCLBMC",
+                "KCLB_DISPLAY",
+                "XGXKLB",
+                "XGXKLB_DISPLAY",
+                "courseCategory",
+                "clazzTypeName",
+                "teachingClassTypeName",
+            ]),
             teaching_class_type,
             capacity: val_to_i32(pick_val(&["KRL", "classCapacity"]), 0),
             selected_count: val_to_i32(pick_val(&["YXRS", "numberOfSelected"]), 0),
@@ -842,4 +904,147 @@ pub struct SchedulePlan {
     pub excluded: Vec<(GrabItem, String)>,
     pub total_priority: i32,
     pub total_credits: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CourseGroup {
+    Required,   // 必修
+    Tongshi,    // 通识（通识教育核心课）
+    NonTongshi, // 非通识（通识非核心/公选/校选/任选）
+    Meiyu,      // 美育
+    Sizheng,    // 思政
+    Other,      // 其他
+}
+
+impl CourseGroup {
+    pub const ALL: [CourseGroup; 6] = [
+        CourseGroup::Required,
+        CourseGroup::Tongshi,
+        CourseGroup::NonTongshi,
+        CourseGroup::Meiyu,
+        CourseGroup::Sizheng,
+        CourseGroup::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CourseGroup::Required => "必修",
+            CourseGroup::Tongshi => "通识",
+            CourseGroup::NonTongshi => "非通识",
+            CourseGroup::Meiyu => "美育",
+            CourseGroup::Sizheng => "思政",
+            CourseGroup::Other => "其他",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CourseGroupCounts {
+    pub selected: usize,
+    pub queue_enabled: usize,
+    pub queue_paused: usize,
+}
+
+impl CourseGroupCounts {
+    pub fn total_active(self) -> usize {
+        self.selected + self.queue_enabled
+    }
+
+    pub fn compact_text(self) -> String {
+        format!("已选{}/清单{}", self.selected, self.queue_enabled)
+    }
+
+    pub fn detail_text(self) -> String {
+        let base = format!(
+            "已选 {} 门 · 清单启用 {} 门（共 {} 门）",
+            self.selected,
+            self.queue_enabled,
+            self.total_active()
+        );
+        if self.queue_paused > 0 {
+            format!("{base} · 暂停 {} 门", self.queue_paused)
+        } else {
+            base
+        }
+    }
+}
+
+pub fn count_course_groups(
+    selected: &[Course],
+    queue: &[GrabItem],
+) -> std::collections::HashMap<CourseGroup, CourseGroupCounts> {
+    let mut counts: std::collections::HashMap<CourseGroup, CourseGroupCounts> =
+        std::collections::HashMap::new();
+    let mut selected_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for c in selected {
+        if selected_ids.insert(c.course_id.as_str()) {
+            counts.entry(c.course_group()).or_default().selected += 1;
+        }
+    }
+    let mut seen_queue: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for it in queue {
+        let cid = it.course.course_id.as_str();
+        if selected_ids.contains(cid) || !seen_queue.insert(cid) {
+            continue;
+        }
+        let entry = counts.entry(it.course.course_group()).or_default();
+        if it.enabled {
+            entry.queue_enabled += 1;
+        } else {
+            entry.queue_paused += 1;
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_course_group_classification_and_counts() {
+        let mk = |id: &str, code: &str, nature: &str, cat: &str, ttype: &str| Course {
+            course_id: id.into(),
+            course_code: code.into(),
+            course_nature: nature.into(),
+            course_category: cat.into(),
+            teaching_class_type: ttype.into(),
+            ..Default::default()
+        };
+
+        let c_req = mk("S1", "0809001", "必修", "专业基础", "TJKC");
+        let c_ts = mk("S2", "ts01011002", "", "", "ALLKC");
+        let c_nts = mk("Q1", "ts02011003", "通识教育非核心课", "", "ALLKC");
+        let c_my = mk("Q2", "my01001", "选修", "艺术", "MYLKC");
+        let c_sz = mk("Q3", "sz01001", "思政选择性必修课", "", "ALLKC");
+        let c_nts_xg = mk("Q4", "9001001", "选修", "", "XGKC");
+        let c_dup_sel = mk("S1", "0809001", "必修", "专业基础", "TJKC");
+
+        assert_eq!(c_req.course_group(), CourseGroup::Required);
+        assert_eq!(c_ts.course_group(), CourseGroup::Tongshi);
+        assert_eq!(c_nts.course_group(), CourseGroup::NonTongshi);
+        assert_eq!(c_my.course_group(), CourseGroup::Meiyu);
+        assert_eq!(c_sz.course_group(), CourseGroup::Sizheng);
+        assert_eq!(c_nts_xg.course_group(), CourseGroup::NonTongshi);
+
+        let selected = vec![c_req, c_ts, c_dup_sel];
+        let mut q_paused = GrabItem::new(c_nts_xg, GrabChannel::Auto);
+        q_paused.enabled = false;
+        let queue = vec![
+            GrabItem::new(mk("S1", "0809001", "必修", "", "TJKC"), GrabChannel::Auto), // dup of selected
+            GrabItem::new(c_nts, GrabChannel::Auto),
+            GrabItem::new(c_my, GrabChannel::Auto),
+            GrabItem::new(c_sz, GrabChannel::Auto),
+            q_paused,
+        ];
+
+        let counts = count_course_groups(&selected, &queue);
+        assert_eq!(counts[&CourseGroup::Required].selected, 1);
+        assert_eq!(counts[&CourseGroup::Required].queue_enabled, 0);
+        assert_eq!(counts[&CourseGroup::Tongshi].selected, 1);
+        assert_eq!(counts[&CourseGroup::NonTongshi].queue_enabled, 1);
+        assert_eq!(counts[&CourseGroup::NonTongshi].queue_paused, 1);
+        assert_eq!(counts[&CourseGroup::Meiyu].queue_enabled, 1);
+        assert_eq!(counts[&CourseGroup::Sizheng].queue_enabled, 1);
+    }
 }

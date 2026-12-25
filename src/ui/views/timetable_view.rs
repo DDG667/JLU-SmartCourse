@@ -1,16 +1,32 @@
 //! Weekly Timetable with per-course deduplication, block merging, Green/Yellow/Red
 //! conflict coloring, and clipped auto-wrapping text.
 
+use std::collections::HashMap;
+
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
 use crate::core::conflict_engine::build_queue_conflict_report;
-use crate::models::{format_week_mask, Course, GrabItem, TimeSlot, DAY_NAMES, DAY_SHORT};
+use crate::models::{
+    count_course_groups, format_week_mask, Course, CourseGroup, GrabItem, TimeSlot, DAY_NAMES,
+    DAY_SHORT,
+};
 use crate::ui::components::{
     m3_card, m3_filter_chip, m3_outlined_button, m3_status_pill, m3_tinted_card, m3_tonal_button,
 };
 use crate::ui::theme::TN;
+
+fn group_badge_colors(g: CourseGroup) -> (Color32, Color32) {
+    match g {
+        CourseGroup::Required => (TN::PRIMARY_CONTAINER, TN::PRIMARY),
+        CourseGroup::Tongshi => (TN::TERTIARY_CONTAINER, TN::TERTIARY),
+        CourseGroup::NonTongshi => (TN::SURFACE_HIGHEST, TN::ON_SURFACE),
+        CourseGroup::Meiyu => (TN::SECONDARY_CONTAINER, TN::SECONDARY),
+        CourseGroup::Sizheng => (TN::WARNING_CONTAINER, TN::WARNING),
+        CourseGroup::Other => (TN::SURFACE_HIGH, TN::ON_SURFACE_MUTED),
+    }
+}
 
 // Conflict color scheme (derived from JLU_schedule dark pastel tones):
 //   0 conflicting courses -> Green
@@ -221,6 +237,8 @@ pub fn render_timetable_view(
     let total_h = ui.available_height().max(420.0);
     let side_w = (total_w * 0.30).clamp(260.0, 350.0);
     let grid_w = (total_w - side_w - 14.0).max(460.0);
+    let group_counts = count_course_groups(selected_courses, queue_items);
+    let get_counts = |g: CourseGroup| group_counts.get(&g).copied().unwrap_or_default();
 
     ui.horizontal_top(|ui| {
         // Left: Merged-block rounded desktop timetable grid
@@ -485,10 +503,18 @@ pub fn render_timetable_view(
                             for j in (i + 1)..entries.len() {
                                 let overlap_mask = entries[i].combined_week_mask & entries[j].combined_week_mask;
                                 if overlap_mask != 0 {
+                                    let ga = entries[i].course.course_group();
+                                    let gb = entries[j].course.course_group();
+                                    let ca = get_counts(ga);
+                                    let cb = get_counts(gb);
                                     conflict_lines.push(format!(
-                                        "• 《{}》⇄《{}》\n  重叠周次：{}",
+                                        "• 《{}》[{}｜{}]\n  ⇄ 《{}》[{}｜{}]\n  重叠周次：{}",
                                         entries[i].course.display_name(),
+                                        ga.label(),
+                                        ca.compact_text(),
                                         entries[j].course.display_name(),
+                                        gb.label(),
+                                        cb.compact_text(),
                                         format_week_mask(overlap_mask)
                                     ));
                                 }
@@ -513,7 +539,8 @@ pub fn render_timetable_view(
                             ui.add_space(6.0);
                         }
 
-                        egui::ScrollArea::vertical().id_salt("cell_insp").max_height(210.0).show(ui, |ui| {
+                        let insp_max_h = (total_h * 0.44).clamp(220.0, 340.0);
+                        egui::ScrollArea::vertical().id_salt("cell_insp").max_height(insp_max_h).show(ui, |ui| {
                             for e in entries {
                                 let (badge, bg, fg) = match e.source {
                                     "selected" => ("已选", GREEN_BG, GREEN_FG),
@@ -521,6 +548,9 @@ pub fn render_timetable_view(
                                     "queue_paused" => ("清单(暂停)", TN::SURFACE_HIGH, TN::ON_SURFACE_MUTED),
                                     _ => ("搜索预览", TN::SECONDARY_CONTAINER, TN::SECONDARY),
                                 };
+                                let grp = e.course.course_group();
+                                let (g_bg, g_fg) = group_badge_colors(grp);
+                                let cnt = get_counts(grp);
                                 let combined_wk = format_week_mask(e.combined_week_mask);
                                 let loc = e
                                     .slots
@@ -540,6 +570,7 @@ pub fn render_timetable_view(
                                             ui.set_max_width(inner_w);
                                             ui.horizontal_wrapped(|ui| {
                                                 m3_status_pill(ui, badge, bg, fg);
+                                                m3_status_pill(ui, grp.label(), g_bg, g_fg);
                                                 ui.label(
                                                     RichText::new(e.course.display_name())
                                                         .color(TN::ON_SURFACE_BRIGHT)
@@ -547,6 +578,18 @@ pub fn render_timetable_view(
                                                         .strong(),
                                                 );
                                             });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{}类已有：{}",
+                                                        grp.label(),
+                                                        cnt.detail_text()
+                                                    ))
+                                                    .color(g_fg)
+                                                    .size(11.5),
+                                                )
+                                                .wrap(),
+                                            );
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(format!(
@@ -594,6 +637,23 @@ pub fn render_timetable_view(
 
             // Conflict Matrix Card
             let report = build_queue_conflict_report(selected_courses, queue_items);
+            let mut course_by_id: HashMap<&str, &Course> = HashMap::new();
+            for c in selected_courses {
+                course_by_id.insert(c.course_id.as_str(), c);
+            }
+            for it in queue_items {
+                course_by_id
+                    .entry(it.course.course_id.as_str())
+                    .or_insert(&it.course);
+            }
+            let fmt_tag = |cid: &str| -> String {
+                if let Some(c) = course_by_id.get(cid) {
+                    let g = c.course_group();
+                    format!("[{}｜{}]", g.label(), get_counts(g).compact_text())
+                } else {
+                    String::new()
+                }
+            };
             m3_card(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -606,8 +666,27 @@ pub fn render_timetable_view(
                     .strong()
                     .size(13.0),
                 );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    for g in CourseGroup::ALL {
+                        let c = get_counts(g);
+                        if g == CourseGroup::Other && c.total_active() == 0 && c.queue_paused == 0 {
+                            continue;
+                        }
+                        let (g_bg, g_fg) = group_badge_colors(g);
+                        m3_status_pill(
+                            ui,
+                            &format!("{} {}/{}", g.label(), c.selected, c.queue_enabled),
+                            g_bg,
+                            g_fg,
+                        )
+                        .on_hover_text(format!("{}类：{}", g.label(), c.detail_text()));
+                    }
+                });
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().id_salt("tt_matrix").max_height(210.0).show(ui, |ui| {
+                let matrix_max_h = (total_h * 0.28).clamp(150.0, 240.0);
+                egui::ScrollArea::vertical().id_salt("tt_matrix").max_height(matrix_max_h).show(ui, |ui| {
                     let mut has_any = false;
                     for it in queue_items {
                         if let Some(sum) = report.per_course.get(&it.course.course_id) {
@@ -615,9 +694,15 @@ pub fn render_timetable_view(
                                 has_any = true;
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!("[已选冲突] {} ⇄ {}", it.course.display_name(), d.course_b_name))
-                                            .color(TN::ERROR)
-                                            .size(12.0),
+                                        RichText::new(format!(
+                                            "[已选冲突] {}{} ⇄ {}{}",
+                                            it.course.display_name(),
+                                            fmt_tag(&it.course.course_id),
+                                            d.course_b_name,
+                                            fmt_tag(&d.course_b_id)
+                                        ))
+                                        .color(TN::ERROR)
+                                        .size(12.0),
                                     )
                                     .wrap(),
                                 );
@@ -633,9 +718,16 @@ pub fn render_timetable_view(
                         };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("[清单互冲] {} ⇄ {}\n  {ov_txt}", d.course_a_name, d.course_b_name))
-                                    .color(TN::WARNING)
-                                    .size(12.0),
+                                RichText::new(format!(
+                                    "[清单互冲] {}{} ⇄ {}{}\n  {ov_txt}",
+                                    d.course_a_name,
+                                    fmt_tag(&d.course_a_id),
+                                    d.course_b_name,
+                                    fmt_tag(&d.course_b_id),
+                                    ov_txt = ov_txt
+                                ))
+                                .color(TN::WARNING)
+                                .size(12.0),
                             )
                             .wrap(),
                         );
