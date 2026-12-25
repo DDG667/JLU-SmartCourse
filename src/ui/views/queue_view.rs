@@ -130,7 +130,7 @@ pub fn render_queue_view(
                         1.0_f32,
                         if it.enabled { TN::SURFACE_HIGHEST } else { TN::OUTLINE_VARIANT },
                     ))
-                    .corner_radius(CornerRadius::same(14))
+                    .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(12, 9))
                     .show(ui, |ui| {
                         ui.set_min_width((card_w - 24.0).max(0.0));
@@ -297,7 +297,7 @@ pub fn render_queue_view(
                             let resp = egui::Frame::new()
                                 .fill(fill)
                                 .stroke(stroke)
-                                .corner_radius(CornerRadius::same(12))
+                                .corner_radius(CornerRadius::same(8))
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());

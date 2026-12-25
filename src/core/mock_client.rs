@@ -77,24 +77,24 @@ fn build_demo_catalog() -> Vec<Course> {
             "YPSJDD":"1-16周(单) 星期三 第5-6节 计算机楼A405",
             "SKSJ":[sksj(&odd,"1-16周(单)",3,5,6,"计算机楼A405","计算机组成原理实验","01","DEMO_SEL_04")]
         }),
-        // Server favorites (3)
+        // Server favorites (3) — assigned across JLU real categories
         json!({
             "JXBID":"DEMO_XG_01","KCH":"9001001","KCM":"人工智能导论与前沿","KXH":"01","SKJS":"陈志强",
-            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"XGKC",
+            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"TSJYHXKC",
             "KRL":100,"YXRS":94,"SFSC":"1",
             "YPSJDD":"1-16周 星期二 第5-6节 逸夫楼B102",
             "SKSJ":[sksj(&all,"1-16周",2,5,6,"逸夫楼B102","人工智能导论与前沿","01","DEMO_XG_01")]
         }),
         json!({
             "JXBID":"DEMO_XG_02","KCH":"9001002","KCM":"博弈论与策略思维","KXH":"01","SKJS":"孙博闻",
-            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"XGKC",
+            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"TSJYHXKC",
             "KRL":80,"YXRS":76,"SFSC":"1",
             "YPSJDD":"1-16周 星期二 第5-6节 经信楼D305",
             "SKSJ":[sksj(&all,"1-16周",2,5,6,"经信楼D305","博弈论与策略思维","01","DEMO_XG_02")]
         }),
         json!({
             "JXBID":"DEMO_XG_03","KCH":"9001003","KCM":"电影音乐鉴赏","KXH":"01","SKJS":"周韵",
-            "XQ":"中心校区","XF":1.5,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"XGKC",
+            "XQ":"中心校区","XF":1.5,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"MYLKC",
             "KRL":120,"YXRS":110,"SFSC":"1",
             "YPSJDD":"1-16周 星期一 第1-2节 第三教学楼201",
             "SKSJ":[sksj(&all,"1-16周",1,1,2,"第三教学楼201","电影音乐鉴赏","01","DEMO_XG_03")]
@@ -102,45 +102,45 @@ fn build_demo_catalog() -> Vec<Course> {
         // Extra catalog courses
         json!({
             "JXBID":"DEMO_XG_04","KCH":"9001004","KCM":"量子计算入门","KXH":"01","SKJS":"林致远",
-            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"自然科学","teachingClassType":"XGKC",
+            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"自然科学","teachingClassType":"TSJYHXKC",
             "KRL":60,"YXRS":55,
             "YPSJDD":"2-16周(双) 星期三 第5-6节 理化楼A101",
             "SKSJ":[sksj(&even,"2-16周(双)",3,5,6,"理化楼A101","量子计算入门","01","DEMO_XG_04")]
         }),
         json!({
             "JXBID":"DEMO_XG_05","KCH":"9001005","KCM":"中国古典诗词赏析","KXH":"01","SKJS":"吴清雅",
-            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"人文社科","teachingClassType":"XGKC",
+            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"人文社科","teachingClassType":"TSJYFHXKC",
             "KRL":100,"YXRS":100,
             "YPSJDD":"1-16周 星期四 第5-6节 东荣会议中心102",
             "SKSJ":[sksj(&all,"1-16周",4,5,6,"东荣会议中心102","中国古典诗词赏析","01","DEMO_XG_05")]
         }),
         json!({
             "JXBID":"DEMO_XG_06","KCH":"9001006","KCM":"心理健康与压力管理","KXH":"01","SKJS":"郭晓萌",
-            "XQ":"中心校区","XF":1.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"XGKC",
+            "XQ":"中心校区","XF":1.0,"KCXZ":"选修","KCLB":"通选课","teachingClassType":"TSJYFHXKC",
             "KRL":90,"YXRS":72,
             "YPSJDD":"1-8周 星期四 第5-6节 经信楼A204",
             "SKSJ":[sksj(&w1_8,"1-8周",4,5,6,"经信楼A204","心理健康与压力管理","01","DEMO_XG_06")]
         }),
         json!({
             "JXBID":"DEMO_XG_07","KCH":"9001007","KCM":"摄影构图与后期艺术","KXH":"01","SKJS":"黄俊杰",
-            "XQ":"南岭校区","XF":2.0,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"XGKC",
+            "XQ":"南岭校区","XF":2.0,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"MYLKC",
             "KRL":50,"YXRS":47,
             "YPSJDD":"1-16周 星期一 第9-10节 逸夫楼C108",
             "SKSJ":[sksj(&all,"1-16周",1,9,10,"逸夫楼C108","摄影构图与后期艺术","01","DEMO_XG_07")]
         }),
         json!({
             "JXBID":"DEMO_XG_08","KCH":"9001007","KCM":"摄影构图与后期艺术","KXH":"02","SKJS":"黄俊杰",
-            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"XGKC",
+            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"艺术","teachingClassType":"MYLKC",
             "KRL":50,"YXRS":42,
             "YPSJDD":"1-16周 星期五 第9-10节 经信楼B301",
             "SKSJ":[sksj(&all,"1-16周",5,9,10,"经信楼B301","摄影构图与后期艺术","02","DEMO_XG_08")]
         }),
         json!({
-            "JXBID":"DEMO_XG_09","KCH":"9001009","KCM":"金融科技与量化基础","KXH":"01","SKJS":"郑泽宇",
-            "XQ":"中心校区","XF":2.0,"KCXZ":"选修","KCLB":"经管","teachingClassType":"XGKC",
+            "JXBID":"DEMO_XG_09","KCH":"9001009","KCM":"新时代中国特色社会主义专题","KXH":"01","SKJS":"郑泽宇",
+            "XQ":"中心校区","XF":2.0,"KCXZ":"限选","KCLB":"思政","teachingClassType":"SZXZBXK",
             "KRL":80,"YXRS":68,
             "YPSJDD":"9-16周 星期四 第5-6节 经信楼C105",
-            "SKSJ":[sksj(&w9_16,"9-16周",4,5,6,"经信楼C105","金融科技与量化基础","01","DEMO_XG_09")]
+            "SKSJ":[sksj(&w9_16,"9-16周",4,5,6,"经信楼C105","新时代中国特色社会主义专题","01","DEMO_XG_09")]
         }),
         json!({
             "JXBID":"DEMO_XG_10","KCH":"9001010","KCM":"创新创业实战工作坊","KXH":"01","SKJS":"刘天宇",
@@ -217,7 +217,17 @@ impl MockCourseApiClient {
                 type_code: "02".into(),
                 type_name: "正选".into(),
                 can_select: true,
-                clazz_type_list: vec!["TJKC".into(), "XGKC".into(), "TYKC".into(), "ALLKC".into()],
+                clazz_type_list: vec![
+                    "TJKC".into(),
+                    "ALLKC".into(),
+                    "TSJYHXKC".into(),
+                    "TSJYFHXKC".into(),
+                    "MYLKC".into(),
+                    "SZXZBXK".into(),
+                    "TYKC".into(),
+                    "XGKC".into(),
+                ],
+                custom_type_names: HashMap::new(),
                 school_term: "2026-2027-2".into(),
                 no_select_reason: String::new(),
             },
@@ -230,7 +240,17 @@ impl MockCourseApiClient {
                 type_code: "03".into(),
                 type_name: "退补选".into(),
                 can_select: true,
-                clazz_type_list: vec!["TJKC".into(), "XGKC".into(), "TYKC".into(), "ALLKC".into()],
+                clazz_type_list: vec![
+                    "TJKC".into(),
+                    "ALLKC".into(),
+                    "TSJYHXKC".into(),
+                    "TSJYFHXKC".into(),
+                    "MYLKC".into(),
+                    "SZXZBXK".into(),
+                    "TYKC".into(),
+                    "XGKC".into(),
+                ],
+                custom_type_names: HashMap::new(),
                 school_term: "2026-2027-2".into(),
                 no_select_reason: String::new(),
             },
@@ -275,8 +295,8 @@ impl CourseApiClient for MockCourseApiClient {
         Ok((self.student.clone(), self.batches.clone()))
     }
 
-    async fn set_batch(&self, _batch: &BatchInfo) -> Result<(), String> {
-        Ok(())
+    async fn set_batch(&self, batch: &BatchInfo) -> Result<BatchInfo, String> {
+        Ok(batch.clone())
     }
 
     async fn sync_server_time(&self) -> Result<f64, String> {

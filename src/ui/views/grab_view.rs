@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
 use crate::models::{GrabConfig, GrabMode, GrabSnapshot, GrabState};
 use crate::ui::components::{
     m3_card, m3_danger_button, m3_filled_button, m3_outlined_button, m3_segmented_2,
-    m3_status_pill, m3_switch, m3_tonal_button,
+    m3_status_pill, m3_switch, m3_text_input, m3_tonal_button,
 };
 use crate::ui::theme::TN;
 
@@ -182,10 +182,9 @@ pub fn render_grab_view(
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!st.running, |ui| {
                 m3_switch(ui, &mut st.sched_enabled, "定时准点开抢");
-                ui.add_enabled(
-                    st.sched_enabled,
-                    egui::TextEdit::singleline(&mut st.sched_time_text).desired_width(165.0),
-                );
+                ui.add_enabled_ui(st.sched_enabled, |ui| {
+                    m3_text_input(ui, &mut st.sched_time_text, "YYYY-MM-DD HH:MM:SS", 180.0, false);
+                });
             });
             if m3_tonal_button(ui, "同步时钟").clicked() {
                 action = GrabAction::SyncClock;
@@ -251,7 +250,7 @@ pub fn render_grab_view(
                     };
                     egui::Frame::new()
                         .fill(TN::SURFACE_HIGH)
-                        .corner_radius(CornerRadius::same(10))
+                        .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -284,7 +283,7 @@ pub fn render_grab_view(
     egui::Frame::new()
         .fill(TN::SURFACE_LOW)
         .stroke(Stroke::new(1.0_f32, TN::SURFACE_HIGHEST))
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {

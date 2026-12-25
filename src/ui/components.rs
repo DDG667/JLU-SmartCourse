@@ -47,10 +47,8 @@ pub fn draw_m3_icon(painter: &Painter, center: Pos2, size: f32, icon: M3Icon, co
                 Vec2::new(size * 0.82, size * 0.74),
             );
             painter.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
-            // Header divider
             let hy = body.top() + body.height() * 0.34;
             painter.line_segment([Pos2::new(body.left(), hy), Pos2::new(body.right(), hy)], stroke);
-            // Binding pegs
             for dx in [-0.24_f32, 0.24_f32] {
                 let px = center.x + size * dx;
                 painter.line_segment(
@@ -58,7 +56,6 @@ pub fn draw_m3_icon(painter: &Painter, center: Pos2, size: f32, icon: M3Icon, co
                     stroke,
                 );
             }
-            // Tiny day dots
             for dy in [0.55_f32, 0.78_f32] {
                 for dx in [0.28_f32, 0.5_f32, 0.72_f32] {
                     painter.circle_filled(
@@ -90,27 +87,153 @@ pub fn draw_m3_icon(painter: &Painter, center: Pos2, size: f32, icon: M3Icon, co
         }
         M3Icon::Stop => {
             let sq = Rect::from_center_size(center, Vec2::splat(size * 0.62));
-            painter.rect_filled(sq, CornerRadius::same(3), color);
+            painter.rect_filled(sq, CornerRadius::same(2), color);
         }
     }
 }
 
-/// Elevated Material 3 tonal card container (always fills available width cleanly).
+/// Core painted button helper guaranteeing 100% mathematically centered text in every layout.
+#[allow(clippy::too_many_arguments)]
+fn m3_button_painted(
+    ui: &mut Ui,
+    label: &str,
+    width_opt: Option<f32>,
+    height: f32,
+    radius: u8,
+    fill: Color32,
+    hover_fill: Color32,
+    stroke: Stroke,
+    fg: Color32,
+    font_size: f32,
+) -> Response {
+    let font_id = FontId::proportional(font_size);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id.clone(), fg);
+    let auto_w = (galley.size().x + 24.0).max(40.0);
+    let w = width_opt.unwrap_or(auto_w).max(auto_w.min(width_opt.unwrap_or(auto_w)));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let bg = if !enabled {
+            TN::SURFACE_HIGH
+        } else if resp.is_pointer_button_down_on() {
+            TN::PRIMARY_CONTAINER
+        } else if resp.hovered() {
+            hover_fill
+        } else {
+            fill
+        };
+        let eff_fg = if enabled { fg } else { TN::ON_SURFACE_MUTED };
+        let eff_stroke = if !enabled {
+            Stroke::new(1.0_f32, TN::OUTLINE_VARIANT)
+        } else if resp.hovered() && stroke.width > 0.0 {
+            Stroke::new(stroke.width.max(1.0_f32), TN::PRIMARY)
+        } else {
+            stroke
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(radius),
+            bg,
+            eff_stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font_id, eff_fg);
+    }
+    resp
+}
+
+/// Crisp single-line text input with vertically centered text and blue focus ring.
+pub fn m3_text_input(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    password: bool,
+) -> Response {
+    let h = 36.0_f32;
+    let id = ui.next_auto_id();
+    let has_focus = ui.memory(|m| m.has_focus(id));
+    let stroke = if has_focus {
+        Stroke::new(1.4_f32, TN::PRIMARY)
+    } else {
+        Stroke::new(1.0_f32, TN::OUTLINE_VARIANT)
+    };
+    let mut inner_resp: Option<Response> = None;
+    Frame::new()
+        .fill(TN::SURFACE_LOW)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(11, 0))
+        .show(ui, |ui| {
+            let iw = (width - 22.0).max(40.0);
+            ui.set_min_size(Vec2::new(iw, h));
+            ui.set_max_size(Vec2::new(iw, h));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let r = ui.add_sized(
+                    [iw, h],
+                    egui::TextEdit::singleline(value)
+                        .id(id)
+                        .password(password)
+                        .hint_text(RichText::new(hint).color(TN::ON_SURFACE_MUTED))
+                        .vertical_align(Align::Center)
+                        .frame(false),
+                );
+                inner_resp = Some(r);
+            });
+        });
+    inner_resp.unwrap()
+}
+
+/// Clean multiline text input with `8px` radius and focus border.
+pub fn m3_text_multiline(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    height: f32,
+) -> Response {
+    let id = ui.next_auto_id();
+    let has_focus = ui.memory(|m| m.has_focus(id));
+    let stroke = if has_focus {
+        Stroke::new(1.4_f32, TN::PRIMARY)
+    } else {
+        Stroke::new(1.0_f32, TN::OUTLINE_VARIANT)
+    };
+    let mut inner_resp: Option<Response> = None;
+    Frame::new()
+        .fill(TN::SURFACE_LOW)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            let r = ui.add_sized(
+                [(width - 20.0).max(60.0), (height - 16.0).max(36.0)],
+                egui::TextEdit::multiline(value)
+                    .id(id)
+                    .hint_text(RichText::new(hint).color(TN::ON_SURFACE_MUTED))
+                    .frame(false),
+            );
+            inner_resp = Some(r);
+        });
+    inner_resp.unwrap()
+}
+
+/// Elevated tonal card container (crisp `10px` radius, full width).
 pub fn m3_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     let target_w = ui.available_width();
     Frame::new()
         .fill(TN::SURFACE)
         .stroke(Stroke::new(1.0_f32, TN::SURFACE_HIGHEST))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::same(16))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
         .show(ui, |ui| {
-            ui.set_min_width((target_w - 32.0).max(0.0));
+            ui.set_min_width((target_w - 28.0).max(0.0));
             add_contents(ui)
         })
         .inner
 }
 
-/// Elevated M3 card with custom fill & border (flush full width).
+/// Tinted card container (`10px` radius, full width).
 pub fn m3_tinted_card<R>(
     ui: &mut Ui,
     fill: Color32,
@@ -121,7 +244,7 @@ pub fn m3_tinted_card<R>(
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width((target_w - 28.0).max(0.0));
@@ -130,146 +253,189 @@ pub fn m3_tinted_card<R>(
         .inner
 }
 
-/// M3 Filled Primary Pill Button (Tokyo Blue).
+/// Filled Primary Button (Tokyo Blue, `8px` radius, dead-center text).
 pub fn m3_filled_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(RichText::new(label).color(TN::ON_PRIMARY).strong())
-        .fill(TN::PRIMARY)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(20))
-        .min_size(Vec2::new(72.0, 34.0));
-    ui.add(btn)
+    m3_button_painted(
+        ui,
+        label,
+        None,
+        34.0,
+        8,
+        TN::PRIMARY,
+        Color32::from_rgb(0x8d, 0xb1, 0xff),
+        Stroke::NONE,
+        TN::ON_PRIMARY,
+        13.5,
+    )
 }
 
-/// M3 Tonal Pill Button (Primary Container).
+/// Full-width Filled Primary Button (dead-center text).
+pub fn m3_filled_button_full(ui: &mut Ui, label: &str, height: f32) -> Response {
+    let w = ui.available_width();
+    m3_button_painted(
+        ui,
+        label,
+        Some(w),
+        height,
+        8,
+        TN::PRIMARY,
+        Color32::from_rgb(0x8d, 0xb1, 0xff),
+        Stroke::NONE,
+        TN::ON_PRIMARY,
+        14.0,
+    )
+}
+
+/// Tonal Button (Primary Container, `8px` radius, dead-center text).
 pub fn m3_tonal_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(RichText::new(label).color(TN::PRIMARY).strong())
-        .fill(TN::PRIMARY_CONTAINER)
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(0x7a, 0xa2, 0xf7, 60),
-        ))
-        .corner_radius(CornerRadius::same(20))
-        .min_size(Vec2::new(64.0, 32.0));
-    ui.add(btn)
+    m3_button_painted(
+        ui,
+        label,
+        None,
+        32.0,
+        8,
+        TN::PRIMARY_CONTAINER,
+        Color32::from_rgb(0x31, 0x40, 0x6b),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x7a, 0xa2, 0xf7, 70)),
+        TN::PRIMARY,
+        13.0,
+    )
 }
 
-/// M3 Outlined Pill Button.
+/// Outlined Button (`8px` radius, dead-center text).
 pub fn m3_outlined_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(RichText::new(label).color(TN::ON_SURFACE))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
-        .corner_radius(CornerRadius::same(20))
-        .min_size(Vec2::new(56.0, 32.0));
-    ui.add(btn)
+    m3_button_painted(
+        ui,
+        label,
+        None,
+        32.0,
+        8,
+        Color32::TRANSPARENT,
+        TN::SURFACE_HIGH,
+        Stroke::new(1.0_f32, TN::OUTLINE_VARIANT),
+        TN::ON_SURFACE,
+        13.0,
+    )
 }
 
-/// M3 Success Pill Button (Tokyo Green).
+/// Success Button (Tokyo Green, `8px` radius, dead-center text).
 pub fn m3_success_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(RichText::new(label).color(TN::SUCCESS).strong())
-        .fill(TN::SUCCESS_CONTAINER)
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(0x9e, 0xce, 0x6a, 110),
-        ))
-        .corner_radius(CornerRadius::same(20))
-        .min_size(Vec2::new(96.0, 34.0));
-    ui.add(btn)
+    m3_button_painted(
+        ui,
+        label,
+        None,
+        34.0,
+        8,
+        TN::SUCCESS_CONTAINER,
+        Color32::from_rgb(0x2d, 0x44, 0x2f),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x9e, 0xce, 0x6a, 120)),
+        TN::SUCCESS,
+        13.0,
+    )
 }
 
-/// M3 Danger Pill Button (Tokyo Coral Red).
+/// Danger Button (Tokyo Coral Red, `8px` radius, dead-center text).
 pub fn m3_danger_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(RichText::new(label).color(TN::ERROR).strong())
-        .fill(TN::ERROR_CONTAINER)
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(0xf7, 0x76, 0x8e, 110),
-        ))
-        .corner_radius(CornerRadius::same(20))
-        .min_size(Vec2::new(60.0, 32.0));
-    ui.add(btn)
+    m3_button_painted(
+        ui,
+        label,
+        None,
+        32.0,
+        8,
+        TN::ERROR_CONTAINER,
+        Color32::from_rgb(0x4d, 0x26, 0x33),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xf7, 0x76, 0x8e, 120)),
+        TN::ERROR,
+        13.0,
+    )
 }
 
-/// M3 Extended Floating Action Button with crisp vector icon.
+/// Extended Floating Action Button (`8px` radius, mathematically centered icon + label).
 pub fn m3_fab(ui: &mut Ui, icon: M3Icon, label: &str, is_running: bool) -> Response {
     let fill = if is_running { TN::ERROR_CONTAINER } else { TN::PRIMARY };
+    let hover_fill = if is_running {
+        Color32::from_rgb(0x4d, 0x26, 0x33)
+    } else {
+        Color32::from_rgb(0x8d, 0xb1, 0xff)
+    };
     let fg = if is_running { TN::ERROR } else { TN::ON_PRIMARY };
     let stroke = if is_running {
         Stroke::new(1.2_f32, TN::ERROR)
     } else {
         Stroke::NONE
     };
-    let desired = Vec2::new(ui.available_width(), 44.0);
+    let desired = Vec2::new(ui.available_width(), 40.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
-        let bg = if resp.hovered() {
-            if is_running {
-                Color32::from_rgb(0x4d, 0x26, 0x33)
-            } else {
-                Color32::from_rgb(0x8d, 0xb1, 0xff)
-            }
-        } else {
-            fill
-        };
+        let bg = if resp.hovered() { hover_fill } else { fill };
         ui.painter()
-            .rect(rect, CornerRadius::same(16), bg, stroke, egui::StrokeKind::Inside);
-        let icon_center = Pos2::new(rect.center().x - 38.0, rect.center().y);
-        draw_m3_icon(ui.painter(), icon_center, 16.0, icon, fg);
+            .rect(rect, CornerRadius::same(8), bg, stroke, egui::StrokeKind::Inside);
+        let font = FontId::proportional(13.5);
+        let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), fg).size().x;
+        let icon_sz = 15.0_f32;
+        let gap = 7.0_f32;
+        let total = icon_sz + gap + text_w;
+        let start_x = rect.center().x - total * 0.5;
+        draw_m3_icon(
+            ui.painter(),
+            Pos2::new(start_x + icon_sz * 0.5, rect.center().y),
+            icon_sz,
+            icon,
+            fg,
+        );
         ui.painter().text(
-            Pos2::new(rect.center().x - 22.0, rect.center().y),
+            Pos2::new(start_x + icon_sz + gap, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(13.5),
+            font,
             fg,
         );
     }
     resp
 }
 
-/// M3 Filter / Category Chip (pill with ✓ prefix when selected).
+/// Filter / Category Chip (`8px` radius, dead-center text).
 pub fn m3_filter_chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let text = if selected {
         format!("✓ {label}")
     } else {
         label.to_string()
     };
-    let (fill, stroke, fg) = if selected {
+    let (fill, hover_fill, stroke, fg) = if selected {
         (
             TN::PRIMARY_CONTAINER,
+            Color32::from_rgb(0x31, 0x40, 0x6b),
             Stroke::new(1.2_f32, TN::PRIMARY),
             TN::ON_SURFACE_BRIGHT,
         )
     } else {
         (
             TN::SURFACE_HIGH,
+            TN::SURFACE_HIGHEST,
             Stroke::new(1.0_f32, TN::OUTLINE_VARIANT),
             TN::ON_SURFACE_VARIANT,
         )
     };
-    let btn = egui::Button::new(RichText::new(text).color(fg).size(12.5))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(16))
-        .min_size(Vec2::new(40.0, 28.0));
-    ui.add(btn)
+    m3_button_painted(ui, &text, None, 28.0, 8, fill, hover_fill, stroke, fg, 12.2)
 }
 
-/// Compact M3 status pill badge.
+/// Compact status pill badge (`6px` radius).
 pub fn m3_status_pill(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) -> Response {
     Frame::new()
         .fill(bg)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 3))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).size(12.0).strong())
+            ui.label(RichText::new(text).color(fg).size(11.8).strong())
         })
         .response
 }
 
-/// Custom-drawn Android Material Design 3 Toggle Switch.
+/// Sleek compact Android Toggle Switch (`38x20` pill track).
 pub fn m3_switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let desired = Vec2::new(44.0, 24.0);
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let desired = Vec2::new(38.0, 20.0);
         let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
         if resp.clicked() {
             *on = !*on;
@@ -281,25 +447,25 @@ pub fn m3_switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
             let track_stroke = if *on {
                 Stroke::NONE
             } else {
-                Stroke::new(1.5_f32, TN::OUTLINE)
+                Stroke::new(1.4_f32, TN::OUTLINE)
             };
             ui.painter().rect(
                 rect,
-                CornerRadius::same(12),
+                CornerRadius::same(10),
                 track_fill,
                 track_stroke,
                 egui::StrokeKind::Inside,
             );
 
-            let thumb_r = egui::lerp(7.0_f32..=9.0_f32, t);
-            let thumb_x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
+            let thumb_r = egui::lerp(6.0_f32..=7.5_f32, t);
+            let thumb_x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
             let thumb_color = if *on { TN::ON_PRIMARY } else { TN::ON_SURFACE_VARIANT };
             ui.painter()
                 .circle_filled(egui::pos2(thumb_x, rect.center().y), thumb_r, thumb_color);
         }
         if !label.is_empty() {
             let lbl_resp = ui.add(
-                egui::Label::new(RichText::new(label).color(TN::ON_SURFACE))
+                egui::Label::new(RichText::new(label).color(TN::ON_SURFACE).size(13.0))
                     .sense(Sense::click()),
             );
             if lbl_resp.clicked() {
@@ -312,7 +478,7 @@ pub fn m3_switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     .inner
 }
 
-/// Connected M3 Segmented Button (2 options), expanding cleanly up to 560px.
+/// Connected Segmented Button (2 options, `10px` outer / `7px` inner, dead-center labels).
 pub fn m3_segmented_2(ui: &mut Ui, left_label: &str, right_label: &str, select_right: &mut bool) -> bool {
     let mut changed = false;
     let total_w = ui.available_width().clamp(220.0, 560.0);
@@ -322,7 +488,7 @@ pub fn m3_segmented_2(ui: &mut Ui, left_label: &str, right_label: &str, select_r
     Frame::new()
         .fill(TN::SURFACE_LOW)
         .stroke(Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
-        .corner_radius(CornerRadius::same(20))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -337,30 +503,40 @@ pub fn m3_segmented_2(ui: &mut Ui, left_label: &str, right_label: &str, select_r
                 } else {
                     right_label.to_string()
                 };
-                let l_btn = egui::Button::new(
-                    RichText::new(left_txt)
-                        .color(if !*select_right { TN::ON_SURFACE_BRIGHT } else { TN::ON_SURFACE_VARIANT })
-                        .strong(),
+                if m3_button_painted(
+                    ui,
+                    &left_txt,
+                    Some(half_w),
+                    30.0,
+                    7,
+                    if !*select_right { TN::PRIMARY_CONTAINER } else { Color32::TRANSPARENT },
+                    if !*select_right { TN::PRIMARY_CONTAINER } else { TN::SURFACE_HIGH },
+                    Stroke::NONE,
+                    if !*select_right { TN::ON_SURFACE_BRIGHT } else { TN::ON_SURFACE_VARIANT },
+                    13.0,
                 )
-                .fill(if !*select_right { TN::PRIMARY_CONTAINER } else { Color32::TRANSPARENT })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(16))
-                .min_size(Vec2::new(half_w, 32.0));
-                if ui.add(l_btn).clicked() && *select_right {
+                .clicked()
+                    && *select_right
+                {
                     *select_right = false;
                     changed = true;
                 }
 
-                let r_btn = egui::Button::new(
-                    RichText::new(right_txt)
-                        .color(if *select_right { TN::ON_SURFACE_BRIGHT } else { TN::ON_SURFACE_VARIANT })
-                        .strong(),
+                if m3_button_painted(
+                    ui,
+                    &right_txt,
+                    Some(half_w),
+                    30.0,
+                    7,
+                    if *select_right { TN::PRIMARY_CONTAINER } else { Color32::TRANSPARENT },
+                    if *select_right { TN::PRIMARY_CONTAINER } else { TN::SURFACE_HIGH },
+                    Stroke::NONE,
+                    if *select_right { TN::ON_SURFACE_BRIGHT } else { TN::ON_SURFACE_VARIANT },
+                    13.0,
                 )
-                .fill(if *select_right { TN::PRIMARY_CONTAINER } else { Color32::TRANSPARENT })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(16))
-                .min_size(Vec2::new(half_w, 32.0));
-                if ui.add(r_btn).clicked() && !*select_right {
+                .clicked()
+                    && !*select_right
+                {
                     *select_right = true;
                     changed = true;
                 }
@@ -369,10 +545,10 @@ pub fn m3_segmented_2(ui: &mut Ui, left_label: &str, right_label: &str, select_r
     changed
 }
 
-/// M3 Navigation Rail destination item with rounded stadium pill indicator and vector icon.
+/// Navigation Rail destination item (`8px` radius, vector icon, badge).
 pub fn m3_nav_item(ui: &mut Ui, icon: M3Icon, label: &str, badge: Option<&str>, active: bool) -> Response {
     let width = ui.available_width();
-    let desired = Vec2::new(width, 40.0);
+    let desired = Vec2::new(width, 38.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -383,11 +559,11 @@ pub fn m3_nav_item(ui: &mut Ui, icon: M3Icon, label: &str, badge: Option<&str>, 
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(20), fill);
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
         if active {
             let bar = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 6.0, rect.center().y - 9.0),
-                Vec2::new(3.5, 18.0),
+                egui::pos2(rect.left() + 4.0, rect.center().y - 9.0),
+                Vec2::new(3.0, 18.0),
             );
             ui.painter().rect_filled(bar, CornerRadius::same(2), TN::PRIMARY);
         }
@@ -396,13 +572,13 @@ pub fn m3_nav_item(ui: &mut Ui, icon: M3Icon, label: &str, badge: Option<&str>, 
         let icon_color = if active { TN::PRIMARY } else { TN::ON_SURFACE_MUTED };
         draw_m3_icon(
             ui.painter(),
-            egui::pos2(rect.left() + 26.0, rect.center().y),
-            16.0,
+            egui::pos2(rect.left() + 24.0, rect.center().y),
+            15.5,
             icon,
             icon_color,
         );
         ui.painter().text(
-            egui::pos2(rect.left() + 46.0, rect.center().y),
+            egui::pos2(rect.left() + 44.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(13.5),
@@ -410,12 +586,12 @@ pub fn m3_nav_item(ui: &mut Ui, icon: M3Icon, label: &str, badge: Option<&str>, 
         );
         if let Some(b) = badge {
             let b_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - 22.0, rect.center().y),
-                Vec2::new(28.0, 20.0),
+                egui::pos2(rect.right() - 20.0, rect.center().y),
+                Vec2::new(26.0, 18.0),
             );
             ui.painter().rect_filled(
                 b_rect,
-                CornerRadius::same(10),
+                CornerRadius::same(6),
                 if active { TN::PRIMARY } else { TN::SURFACE_HIGHEST },
             );
             ui.painter().text(
@@ -430,16 +606,16 @@ pub fn m3_nav_item(ui: &mut Ui, icon: M3Icon, label: &str, badge: Option<&str>, 
     resp
 }
 
-/// Floating Material 3 Snackbar with colored left accent stripe.
+/// Floating Snackbar (`8px` radius, colored left accent stripe).
 pub fn m3_snackbar(ui: &mut Ui, message: &str, accent: Color32, on_dismiss: &mut bool) {
     Frame::new()
         .fill(TN::SURFACE_HIGHEST)
         .stroke(Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(14, 9))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (stripe_rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 20.0), Sense::hover());
+                let (stripe_rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 18.0), Sense::hover());
                 ui.painter().rect_filled(stripe_rect, CornerRadius::same(2), accent);
                 ui.add_space(4.0);
                 ui.label(RichText::new(message).color(TN::ON_SURFACE_BRIGHT).size(13.0));

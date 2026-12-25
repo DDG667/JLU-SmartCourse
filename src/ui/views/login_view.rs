@@ -3,8 +3,9 @@
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, TextureHandle, Vec2};
 
 use crate::ui::components::{
-    m3_card, m3_filled_button, m3_outlined_button, m3_segmented_2, m3_status_pill, m3_success_button,
-    m3_switch, m3_tinted_card, m3_tonal_button,
+    m3_card, m3_filled_button_full, m3_outlined_button, m3_segmented_2, m3_status_pill,
+    m3_success_button, m3_switch, m3_text_input, m3_text_multiline, m3_tinted_card,
+    m3_tonal_button,
 };
 use crate::ui::theme::TN;
 
@@ -68,34 +69,33 @@ impl Default for LoginViewState {
 
 pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginViewState) -> LoginAction {
     let mut action = LoginAction::None;
+    let top_pad = ((ui.available_height() - 550.0) * 0.35).max(20.0);
 
     ui.vertical_centered(|ui| {
-        ui.add_space(28.0);
+        ui.add_space(top_pad);
         ui.allocate_ui_with_layout(
-            Vec2::new(520.0, ui.available_height()),
+            Vec2::new(480.0, ui.available_height()),
             Layout::top_down(Align::LEFT),
             |ui| {
-                // App Hero Header
+                // Clean inline App Hero Header
                 ui.horizontal(|ui| {
-                    m3_status_pill(ui, "JLU v2.0 Rust", TN::PRIMARY_CONTAINER, TN::PRIMARY);
-                    m3_status_pill(ui, "Material 3 · Tokyo Night", TN::SECONDARY_CONTAINER, TN::SECONDARY);
-                    m3_status_pill(ui, "GPLv3", TN::SURFACE_HIGH, TN::ON_SURFACE_VARIANT);
+                    ui.label(
+                        RichText::new("吉林大学智能选课抢课软件")
+                            .color(TN::ON_SURFACE_BRIGHT)
+                            .size(21.0)
+                            .strong(),
+                    );
+                    m3_status_pill(ui, "v2.0 · GPLv3", TN::PRIMARY_CONTAINER, TN::PRIMARY);
                 });
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 ui.label(
-                    RichText::new("吉林大学智能选课抢课软件")
-                        .color(TN::ON_SURFACE_BRIGHT)
-                        .size(24.0)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new("无限本地清单 · 全量双维度冲突检测 · Tokio 原生并发 · 定时准点开抢")
+                    RichText::new("无限本地清单 · 全量冲突检测 · Tokio 并发 · 定时开抢")
                         .color(TN::ON_SURFACE_VARIANT)
-                        .size(13.0),
+                        .size(12.5),
                 );
-                ui.add_space(16.0);
+                ui.add_space(14.0);
 
-                // Main Login M3 Card
+                // Main Login Card
                 m3_card(ui, |ui| {
                     m3_segmented_2(
                         ui,
@@ -103,57 +103,47 @@ pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginV
                         "浏览器辅助 (Token)",
                         &mut st.use_token_tab,
                     );
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
 
                     if !st.use_token_tab {
-                        ui.label(RichText::new("学号").color(TN::ON_SURFACE_VARIANT).size(12.5));
-                        ui.add_sized(
-                            [ui.available_width(), 36.0],
-                            egui::TextEdit::singleline(&mut st.username).hint_text("请输入学号（如 2024000101）"),
+                        ui.label(RichText::new("学号").color(TN::ON_SURFACE_VARIANT).size(12.2));
+                        m3_text_input(
+                            ui,
+                            &mut st.username,
+                            "请输入学号（如 2024000101）",
+                            ui.available_width(),
+                            false,
                         );
                         ui.add_space(8.0);
 
-                        ui.label(RichText::new("密码").color(TN::ON_SURFACE_VARIANT).size(12.5));
+                        ui.label(RichText::new("密码").color(TN::ON_SURFACE_VARIANT).size(12.2));
                         ui.horizontal(|ui| {
                             let pwd_w = (ui.available_width() - 68.0).max(160.0);
-                            ui.add_sized(
-                                [pwd_w, 36.0],
-                                egui::TextEdit::singleline(&mut st.password)
-                                    .password(!st.show_password)
-                                    .hint_text("请输入选课系统密码"),
+                            m3_text_input(
+                                ui,
+                                &mut st.password,
+                                "请输入选课系统密码",
+                                pwd_w,
+                                !st.show_password,
                             );
                             let toggle_lbl = if st.show_password { "隐藏" } else { "显示" };
-                            if ui
-                                .add_sized(
-                                    [60.0, 36.0],
-                                    egui::Button::new(RichText::new(toggle_lbl).color(TN::ON_SURFACE_VARIANT).size(12.0))
-                                        .fill(TN::SURFACE_HIGH)
-                                        .stroke(Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
-                                        .corner_radius(CornerRadius::same(14)),
-                                )
-                                .clicked()
-                            {
+                            if m3_outlined_button(ui, toggle_lbl).clicked() {
                                 st.show_password = !st.show_password;
                             }
                         });
                         ui.add_space(8.0);
 
-                        ui.label(RichText::new("验证码（点击右侧图片可刷新）").color(TN::ON_SURFACE_VARIANT).size(12.5));
+                        ui.label(RichText::new("验证码（点击右侧图片刷新）").color(TN::ON_SURFACE_VARIANT).size(12.2));
                         ui.horizontal(|ui| {
                             let cap_box_w = 132.0;
                             let input_w = (ui.available_width() - cap_box_w - 8.0).max(140.0);
-                            let enter = ui
-                                .add_sized(
-                                    [input_w, 38.0],
-                                    egui::TextEdit::singleline(&mut st.captcha).hint_text("输入右侧验证码"),
-                                )
-                                .lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let resp = m3_text_input(ui, &mut st.captcha, "输入右侧验证码", input_w, false);
+                            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                             let cap_rect = egui::Frame::new()
-                                .fill(TN::SURFACE_HIGH)
+                                .fill(TN::SURFACE_LOW)
                                 .stroke(Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(8))
                                 .inner_margin(egui::Margin::same(2))
                                 .show(ui, |ui| {
                                     if let Some(ref tex) = st.captcha_texture {
@@ -189,7 +179,7 @@ pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginV
 
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 16.0;
+                            ui.spacing_mut().item_spacing.x = 18.0;
                             if m3_switch(ui, &mut st.remember_user, "记住学号").changed() && !st.remember_user {
                                 st.remember_password = false;
                             }
@@ -202,17 +192,13 @@ pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginV
                         ui.add_space(12.0);
 
                         ui.add_enabled_ui(!st.busy, |ui| {
-                            let btn = egui::Button::new(
-                                RichText::new(if st.busy { "登录中…" } else { "登录选课系统" })
-                                    .color(TN::ON_PRIMARY)
-                                    .strong()
-                                    .size(14.0),
+                            if m3_filled_button_full(
+                                ui,
+                                if st.busy { "登录中…" } else { "登录选课系统" },
+                                38.0,
                             )
-                            .fill(TN::PRIMARY)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(20))
-                            .min_size(Vec2::new(ui.available_width(), 40.0));
-                            if ui.add(btn).clicked() {
+                            .clicked()
+                            {
                                 action = LoginAction::PasswordLogin {
                                     username: st.username.clone(),
                                     password: st.password.clone(),
@@ -224,7 +210,7 @@ pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginV
                         });
                     } else {
                         ui.label(
-                            RichText::new("若验证码异常或学校启用了统一认证页面，请先在系统浏览器登录选课官网，然后导入 Token：")
+                            RichText::new("若验证码异常或启用了统一认证，请先在浏览器登录官网并导入 Token：")
                                 .color(TN::ON_SURFACE_VARIANT)
                                 .size(12.5),
                         );
@@ -244,7 +230,7 @@ pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginV
                         ui.add_space(6.0);
                         egui::Frame::new()
                             .fill(TN::SURFACE_LOW)
-                            .corner_radius(CornerRadius::same(10))
+                            .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(10, 6))
                             .show(ui, |ui| {
                                 ui.set_min_width((ui.available_width() - 20.0).max(0.0));
@@ -252,26 +238,26 @@ pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginV
                             });
                         ui.add_space(8.0);
 
-                        ui.label(RichText::new("2. Authorization Token（必填）").color(TN::ON_SURFACE_VARIANT).size(12.5));
-                        ui.add_sized(
-                            [ui.available_width(), 64.0],
-                            egui::TextEdit::multiline(&mut st.token)
-                                .hint_text("粘贴 sessionStorage.getItem('token') 的值…"),
+                        ui.label(RichText::new("2. Authorization Token（必填）").color(TN::ON_SURFACE_VARIANT).size(12.2));
+                        m3_text_multiline(
+                            ui,
+                            &mut st.token,
+                            "粘贴 sessionStorage.getItem('token') 的值…",
+                            ui.available_width(),
+                            66.0,
                         );
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Cookie（可选，通常留空）").color(TN::ON_SURFACE_VARIANT).size(12.5));
-                        ui.add_sized(
-                            [ui.available_width(), 34.0],
-                            egui::TextEdit::singleline(&mut st.cookie).hint_text("可选"),
-                        );
+                        ui.label(RichText::new("Cookie（可选，通常留空）").color(TN::ON_SURFACE_VARIANT).size(12.2));
+                        m3_text_input(ui, &mut st.cookie, "可选", ui.available_width(), false);
                         ui.add_space(10.0);
 
                         ui.add_enabled_ui(!st.busy, |ui| {
-                            if ui
-                                .add_sized([ui.available_width(), 40.0], |ui: &mut egui::Ui| {
-                                    m3_filled_button(ui, if st.busy { "验证中…" } else { "使用 Token 登录" })
-                                })
-                                .clicked()
+                            if m3_filled_button_full(
+                                ui,
+                                if st.busy { "验证中…" } else { "使用 Token 登录" },
+                                38.0,
+                            )
+                            .clicked()
                             {
                                 action = LoginAction::TokenLogin {
                                     token: st.token.clone(),
@@ -284,40 +270,34 @@ pub fn render_login_view(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut LoginV
                     if !st.status_msg.is_empty() {
                         ui.add_space(8.0);
                         let color = if st.status_is_error { TN::ERROR } else { TN::ON_SURFACE_VARIANT };
-                        ui.label(RichText::new(&st.status_msg).color(color).size(12.5));
+                        ui.label(RichText::new(&st.status_msg).color(color).size(12.2));
                     }
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
-                // Offline Demo Card (strictly bounded left column so text never overlaps button)
+                // Offline Demo Card
                 m3_tinted_card(
                     ui,
                     TN::SUCCESS_CONTAINER,
                     Color32::from_rgba_unmultiplied(0x9e, 0xce, 0x6a, 80),
                     |ui| {
                         ui.horizontal(|ui| {
-                            let left_w = (ui.available_width() - 138.0).max(180.0);
+                            let left_w = (ui.available_width() - 122.0).max(180.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(left_w, 0.0),
                                 Layout::top_down(Align::LEFT),
                                 |ui| {
                                     ui.set_max_width(left_w);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("无校园网 / 先体验全套功能？")
-                                                .color(TN::ON_SURFACE_BRIGHT)
-                                                .strong(),
-                                        )
-                                        .wrap(),
+                                    ui.label(
+                                        RichText::new("无校园网 / 先体验全套功能？")
+                                            .color(TN::ON_SURFACE_BRIGHT)
+                                            .strong(),
                                     );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("内置 18 门模拟课程、单双周冲突、互冲收藏与捡漏场景，零风险演练。")
-                                                .color(TN::ON_SURFACE_VARIANT)
-                                                .size(12.0),
-                                        )
-                                        .wrap(),
+                                    ui.label(
+                                        RichText::new("内置 18 门模拟课程、单双周冲突与捡漏场景，零风险体验。")
+                                            .color(TN::ON_SURFACE_VARIANT)
+                                            .size(12.0),
                                     );
                                 },
                             );

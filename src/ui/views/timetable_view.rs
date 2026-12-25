@@ -7,7 +7,7 @@ use crate::models::{Course, GrabItem, TimeSlot, DAY_NAMES, DAY_SHORT};
 use crate::ui::components::{
     m3_card, m3_filter_chip, m3_outlined_button, m3_status_pill, m3_tinted_card, m3_tonal_button,
 };
-use crate::ui::theme::TN;
+use crate::ui::theme::{course_card_colors, TN};
 
 pub enum TimetableAction {
     None,
@@ -74,8 +74,7 @@ pub fn render_timetable_view(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             m3_status_pill(ui, "预览", TN::SECONDARY_CONTAINER, TN::SECONDARY);
             m3_status_pill(ui, "冲突重叠", TN::ERROR_CONTAINER, TN::ERROR);
-            m3_status_pill(ui, "抢课清单", TN::SUCCESS_CONTAINER, TN::SUCCESS);
-            m3_status_pill(ui, "已选课程", TN::PRIMARY_CONTAINER, TN::PRIMARY);
+            m3_status_pill(ui, "每门课程独立配色 (JLU_schedule)", TN::SURFACE_HIGH, TN::ON_SURFACE_VARIANT);
         });
     });
     ui.add_space(6.0);
@@ -171,7 +170,7 @@ pub fn render_timetable_view(
             egui::Frame::new()
                 .fill(TN::SURFACE)
                 .stroke(Stroke::new(1.0_f32, TN::SURFACE_HIGHEST))
-                .corner_radius(CornerRadius::same(16))
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(4))
                 .show(ui, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(full_size, Sense::click());
@@ -219,7 +218,7 @@ pub fn render_timetable_view(
                             if st.active_cell == Some((r, d)) {
                                 painter.rect_stroke(
                                     cell_rect.shrink(1.0),
-                                    CornerRadius::same(8),
+                                    CornerRadius::same(6),
                                     Stroke::new(1.8_f32, TN::PRIMARY),
                                     egui::StrokeKind::Inside,
                                 );
@@ -244,26 +243,61 @@ pub fn render_timetable_view(
                                 }
                             }
 
-                            let (bg, accent) = if has_conflict {
-                                (TN::ERROR_CONTAINER, TN::ERROR)
-                            } else if entries.iter().any(|e| e.source == "preview") {
-                                (TN::SECONDARY_CONTAINER, TN::SECONDARY)
-                            } else if entries.iter().any(|e| e.source == "selected") {
-                                (TN::PRIMARY_CONTAINER, TN::PRIMARY)
+                            let first = &entries[0];
+                            let color_key = if !first.course.course_code.is_empty() {
+                                &first.course.course_code
+                            } else if !first.course.course_name.is_empty() {
+                                &first.course.course_name
                             } else {
-                                (TN::SUCCESS_CONTAINER, TN::SUCCESS)
+                                &first.course.course_id
+                            };
+                            let (pal_bg, pal_fg) = course_card_colors(color_key);
+
+                            let (bg, accent, text_fg, border) = if has_conflict {
+                                (
+                                    eframe::egui::Color32::from_rgb(0x4A, 0x21, 0x2A),
+                                    TN::ERROR,
+                                    TN::ERROR,
+                                    Stroke::new(1.4_f32, TN::ERROR),
+                                )
+                            } else if entries.iter().any(|e| e.source == "preview") {
+                                (
+                                    pal_bg,
+                                    TN::SECONDARY,
+                                    pal_fg,
+                                    Stroke::new(1.3_f32, TN::SECONDARY),
+                                )
+                            } else if first.source == "queue_paused" {
+                                (
+                                    eframe::egui::Color32::from_rgba_unmultiplied(pal_bg.r(), pal_bg.g(), pal_bg.b(), 155),
+                                    eframe::egui::Color32::from_rgba_unmultiplied(pal_fg.r(), pal_fg.g(), pal_fg.b(), 155),
+                                    eframe::egui::Color32::from_rgba_unmultiplied(pal_fg.r(), pal_fg.g(), pal_fg.b(), 175),
+                                    Stroke::NONE,
+                                )
+                            } else if first.source == "queue" {
+                                (
+                                    pal_bg,
+                                    pal_fg,
+                                    pal_fg,
+                                    Stroke::new(
+                                        1.0_f32,
+                                        eframe::egui::Color32::from_rgba_unmultiplied(pal_fg.r(), pal_fg.g(), pal_fg.b(), 110),
+                                    ),
+                                )
+                            } else {
+                                // Already selected
+                                (pal_bg, pal_fg, pal_fg, Stroke::NONE)
                             };
 
-                            let card = cell_rect.shrink(2.5);
-                            painter.rect_filled(card, CornerRadius::same(7), bg);
-                            // M3 Calendar left 3px accent stripe
+                            let card = cell_rect.shrink(2.0);
+                            painter.rect(card, CornerRadius::same(6), bg, border, egui::StrokeKind::Inside);
+                            // Desktop left 3px accent stripe (keeping original shape, JLU_schedule colors!)
                             let bar = Rect::from_min_size(
                                 Pos2::new(card.left() + 1.0, card.top() + 3.0),
                                 Vec2::new(3.0, (card.height() - 6.0).max(2.0)),
                             );
                             painter.rect_filled(bar, CornerRadius::same(2), accent);
 
-                            let first = &entries[0];
                             let tag = match first.source {
                                 "selected" => "已",
                                 "queue" => "抢",
@@ -272,19 +306,17 @@ pub fn render_timetable_view(
                             };
                             let label = if entries.len() == 1 {
                                 format!("[{tag}]{}", short_title(&first.course.course_name, 5))
+                            } else if has_conflict {
+                                format!("⚠ {}门冲突", entries.len())
                             } else {
-                                format!(
-                                    "{}{}",
-                                    if has_conflict { "⚠ " } else { "" },
-                                    format!("{}门课程", entries.len())
-                                )
+                                format!("{}门课程", entries.len())
                             };
                             painter.text(
                                 Pos2::new(card.center().x + 2.0, card.center().y),
                                 Align2::CENTER_CENTER,
                                 label,
                                 FontId::proportional(10.5),
-                                if has_conflict { TN::ERROR } else { TN::ON_SURFACE_BRIGHT },
+                                text_fg,
                             );
                         }
                     }
@@ -349,15 +381,27 @@ pub fn render_timetable_view(
                         }
                         egui::ScrollArea::vertical().id_salt("cell_insp").max_height(190.0).show(ui, |ui| {
                             for e in entries {
+                                let ckey = if !e.course.course_code.is_empty() {
+                                    &e.course.course_code
+                                } else if !e.course.course_name.is_empty() {
+                                    &e.course.course_name
+                                } else {
+                                    &e.course.course_id
+                                };
+                                let (pbg, pfg) = course_card_colors(ckey);
                                 let (badge, bg, fg) = match e.source {
-                                    "selected" => ("已选", TN::PRIMARY_CONTAINER, TN::PRIMARY),
-                                    "queue" => ("清单(启用)", TN::SUCCESS_CONTAINER, TN::SUCCESS),
+                                    "selected" => ("已选", pbg, pfg),
+                                    "queue" => ("清单(启用)", pbg, pfg),
                                     "queue_paused" => ("清单(暂停)", TN::SURFACE_HIGH, TN::ON_SURFACE_MUTED),
                                     _ => ("搜索预览", TN::SECONDARY_CONTAINER, TN::SECONDARY),
                                 };
                                 egui::Frame::new()
                                     .fill(TN::SURFACE_HIGH)
-                                    .corner_radius(CornerRadius::same(10))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        eframe::egui::Color32::from_rgba_unmultiplied(pfg.r(), pfg.g(), pfg.b(), 70),
+                                    ))
+                                    .corner_radius(CornerRadius::same(6))
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());

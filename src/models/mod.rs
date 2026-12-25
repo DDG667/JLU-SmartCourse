@@ -14,14 +14,19 @@ pub const DAY_SHORT: [&str; 8] = ["", "周一", "周二", "周三", "周四", "�
 pub fn course_type_label(code: &str) -> &str {
     match code {
         "TJKC" => "推荐课程",
-        "XGKC" => "通选/校选",
         "ALLKC" => "全校课程",
-        "FANKC" => "方案内",
-        "FAWKC" => "方案外",
+        "TSJYHXKC" => "通识教育核心课",
+        "TSJYFHXKC" => "通识教育非核心课",
+        "MYLKC" => "美育类课程",
+        "SZXZBXK" => "思政选择性必修课",
+        "DYKZKC" => "德育扩展课",
+        "XGKC" => "通选/校选",
+        "FANKC" => "方案内课程",
+        "FAWKC" => "方案外课程",
         "TYKC" => "体育课程",
         "CXKC" => "重修课程",
         "FXKC" => "辅修课程",
-        "YJSKC" => "研究生课",
+        "YJSKC" => "研究生课程",
         "SCKC" => "官网收藏",
         "" => "课程",
         other => other,
@@ -386,6 +391,8 @@ pub struct BatchInfo {
     pub no_select_reason: String,
     pub can_select: bool,
     pub clazz_type_list: Vec<String>,
+    #[serde(default)]
+    pub custom_type_names: std::collections::HashMap<String, String>,
     pub school_term: String,
 }
 
@@ -401,25 +408,37 @@ impl BatchInfo {
             })
             .unwrap_or_default();
 
-        if clazz_types.is_empty() {
-            for (flag, code) in [
-                ("displayTJKC", "TJKC"),
-                ("displayFANKC", "FANKC"),
-                ("displayFAWKC", "FAWKC"),
-                ("displayXGKC", "XGKC"),
-                ("displayTYKC", "TYKC"),
-                ("displayCXKC", "CXKC"),
-                ("displayFXKC", "FXKC"),
-                ("displayALLKC", "ALLKC"),
-                ("displayYJSKC", "YJSKC"),
-            ] {
-                if val_to_str(data.get(flag)) == "1" {
-                    clazz_types.push(code.to_string());
-                }
+        // Always merge ALL display* flags (never ignore them when clazzTypeList is non-empty)
+        for (flag, code) in [
+            ("displayTJKC", "TJKC"),
+            ("displayALLKC", "ALLKC"),
+            ("displayTSJYHXKC", "TSJYHXKC"),
+            ("displayTSJYFHXKC", "TSJYFHXKC"),
+            ("displayMYLKC", "MYLKC"),
+            ("displaySZXZBXK", "SZXZBXK"),
+            ("displayDYKZKC", "DYKZKC"),
+            ("displayXGKC", "XGKC"),
+            ("displayFANKC", "FANKC"),
+            ("displayFAWKC", "FAWKC"),
+            ("displayTYKC", "TYKC"),
+            ("displayCXKC", "CXKC"),
+            ("displayFXKC", "FXKC"),
+            ("displayYJSKC", "YJSKC"),
+        ] {
+            if val_to_str(data.get(flag)) == "1" && !clazz_types.iter().any(|c| c == code) {
+                clazz_types.push(code.to_string());
             }
         }
         if clazz_types.is_empty() {
-            clazz_types = vec!["TJKC".into(), "XGKC".into(), "ALLKC".into()];
+            clazz_types = vec![
+                "TJKC".into(),
+                "ALLKC".into(),
+                "TSJYHXKC".into(),
+                "TSJYFHXKC".into(),
+                "MYLKC".into(),
+                "SZXZBXK".into(),
+                "XGKC".into(),
+            ];
         }
 
         let batch_id = {
@@ -458,6 +477,7 @@ impl BatchInfo {
             no_select_reason: val_to_str(data.get("noSelectReason")),
             can_select: val_to_str(data.get("canSelect")) != "0",
             clazz_type_list: clazz_types,
+            custom_type_names: std::collections::HashMap::new(),
             school_term,
         }
     }

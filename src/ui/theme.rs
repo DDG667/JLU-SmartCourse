@@ -46,6 +46,29 @@ impl TN {
     pub const ERROR_CONTAINER: Color32 = Color32::from_rgb(0x3d, 0x20, 0x2b);  // #3d202b
 }
 
+/// 8-color dark timetable course card palette matching `DDG667/JLU_schedule` (`CourseCardColors.kt`).
+/// Tuple layout: `(dark_bg, pastel_fg)`.
+pub const COURSE_PALETTE: [(Color32, Color32); 8] = [
+    (Color32::from_rgb(0x4A, 0x32, 0x21), Color32::from_rgb(0xFA, 0xD8, 0xC0)), // Warm Peach
+    (Color32::from_rgb(0x21, 0x38, 0x4A), Color32::from_rgb(0xC9, 0xE7, 0xFF)), // Sky Blue
+    (Color32::from_rgb(0x2B, 0x46, 0x25), Color32::from_rgb(0xD8, 0xF4, 0xD2)), // Mint Leaf
+    (Color32::from_rgb(0x4A, 0x3E, 0x21), Color32::from_rgb(0xFF, 0xE6, 0xA8)), // Amber Gold
+    (Color32::from_rgb(0x30, 0x21, 0x4A), Color32::from_rgb(0xE6, 0xD7, 0xFF)), // Lavender
+    (Color32::from_rgb(0x4A, 0x21, 0x2A), Color32::from_rgb(0xFF, 0xD7, 0xE0)), // Rose Pink
+    (Color32::from_rgb(0x2A, 0x41, 0x3F), Color32::from_rgb(0xD8, 0xF0, 0xEE)), // Teal Cyan
+    (Color32::from_rgb(0x4A, 0x35, 0x21), Color32::from_rgb(0xFF, 0xE1, 0xC4)), // Soft Apricot
+];
+
+/// Deterministically assign a `(dark_bg, pastel_fg)` pair from `COURSE_PALETTE`.
+pub fn course_card_colors(course_key: &str) -> (Color32, Color32) {
+    let mut hash: u64 = 14695981039346656037;
+    for b in course_key.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    COURSE_PALETTE[(hash as usize) % COURSE_PALETTE.len()]
+}
+
 pub fn apply_tokyo_night_m3_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.dark_mode = true;
@@ -55,9 +78,9 @@ pub fn apply_tokyo_night_m3_theme(ctx: &egui::Context) {
     visuals.extreme_bg_color = TN::SURFACE_LOW;
     visuals.code_bg_color = TN::SURFACE_LOW;
 
-    visuals.window_corner_radius = CornerRadius::same(20);
+    visuals.window_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0_f32, TN::OUTLINE_VARIANT);
-    visuals.menu_corner_radius = CornerRadius::same(14);
+    visuals.menu_corner_radius = CornerRadius::same(10);
     visuals.override_text_color = Some(TN::ON_SURFACE);
 
     visuals.selection.bg_fill = TN::PRIMARY_CONTAINER;
@@ -71,43 +94,43 @@ pub fn apply_tokyo_night_m3_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.weak_bg_fill = TN::SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, TN::OUTLINE_VARIANT);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TN::ON_SURFACE);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(12);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    // Inactive widgets (outlined fields / tonal pills)
+    // Inactive widgets (outlined fields / tonal controls)
     visuals.widgets.inactive.bg_fill = TN::SURFACE_HIGH;
     visuals.widgets.inactive.weak_bg_fill = TN::SURFACE_HIGH;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, TN::OUTLINE_VARIANT);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TN::ON_SURFACE);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(14);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
     // Hovered
     visuals.widgets.hovered.bg_fill = TN::SURFACE_HIGHEST;
     visuals.widgets.hovered.weak_bg_fill = TN::SURFACE_HIGHEST;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, TN::PRIMARY);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TN::ON_SURFACE_BRIGHT);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(14);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
     // Active / pressed
     visuals.widgets.active.bg_fill = TN::PRIMARY_CONTAINER;
     visuals.widgets.active.weak_bg_fill = TN::PRIMARY_CONTAINER;
     visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, TN::PRIMARY);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TN::ON_SURFACE_BRIGHT);
-    visuals.widgets.active.corner_radius = CornerRadius::same(14);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
     // Open combo/menu
     visuals.widgets.open.bg_fill = TN::SURFACE_HIGHEST;
     visuals.widgets.open.weak_bg_fill = TN::SURFACE_HIGHEST;
     visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, TN::PRIMARY);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TN::ON_SURFACE_BRIGHT);
-    visuals.widgets.open.corner_radius = CornerRadius::same(14);
+    visuals.widgets.open.corner_radius = CornerRadius::same(8);
 
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(14.0, 7.0);
-    style.spacing.window_margin = egui::Margin::same(16);
-    style.spacing.interact_size = egui::vec2(36.0, 28.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(14);
+    style.spacing.interact_size = egui::vec2(32.0, 30.0);
     style.spacing.slider_width = 160.0;
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;

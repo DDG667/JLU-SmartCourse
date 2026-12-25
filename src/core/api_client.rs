@@ -23,6 +23,15 @@ static URLMAPS_BLOCK_RE: Lazy<Regex> =
 static URLMAPS_PAIR_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"["']?(/[a-zA-Z0-9_/\-]+)["']?\s*:\s*["'](/[a-zA-Z0-9_/\-]+)["']"#).unwrap()
 });
+static MENU_ITEM_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#""teachingClassType"\s*:\s*"([^"]+)"[^{}]*?"displayName"\s*:\s*"([^"]+)""#).unwrap()
+});
+static MENU_ITEM_REV_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#""displayName"\s*:\s*"([^"]+)"[^{}]*?"teachingClassType"\s*:\s*"([^"]+)""#).unwrap()
+});
+static CAMPUS_OBJ_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"currentCampus\s*=\s*(\{[^}]+\})"#).unwrap()
+});
 
 pub fn parse_urlmaps(html: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -36,6 +45,46 @@ pub fn parse_urlmaps(html: &str) -> HashMap<String, String> {
         }
     }
     map
+}
+
+/// Extract `(teachingClassType, displayName)` menu tabs from grablessons HTML.
+/// Skips `YXKC` and `SCKC` which already have dedicated sidebar views.
+pub fn parse_menu_list(html: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push_unique = |code: &str, name: &str| {
+        let c = code.trim();
+        let n = name.trim();
+        if c.is_empty() || matches!(c, "YXKC" | "SCKC") {
+            return;
+        }
+        if !out.iter().any(|(ex, _)| ex == c) {
+            out.push((c.to_string(), n.to_string()));
+        }
+    };
+    for caps in MENU_ITEM_RE.captures_iter(html) {
+        if let (Some(c), Some(n)) = (caps.get(1), caps.get(2)) {
+            push_unique(c.as_str(), n.as_str());
+        }
+    }
+    for caps in MENU_ITEM_REV_RE.captures_iter(html) {
+        if let (Some(n), Some(c)) = (caps.get(1), caps.get(2)) {
+            push_unique(c.as_str(), n.as_str());
+        }
+    }
+    out
+}
+
+/// Extract currentCampus code from grablessons HTML if present.
+pub fn parse_current_campus(html: &str) -> Option<String> {
+    let caps = CAMPUS_OBJ_RE.captures(html)?;
+    let block = caps.get(1)?.as_str();
+    let v: Value = serde_json::from_str(block).ok()?;
+    let code = v.get("code")?.as_str()?.trim();
+    if code.is_empty() {
+        None
+    } else {
+        Some(code.to_string())
+    }
 }
 
 pub fn parse_course_rows(rows: &[Value], default_type: &str) -> Vec<Course> {
@@ -103,7 +152,7 @@ pub trait CourseApiClient: Send + Sync {
     async fn fetch_captcha(&self) -> Result<(String, String), String>;
     async fn login(&self, username: &str, password: &str, captcha: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String>;
     async fn login_with_token(&self, token: &str, cookie: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String>;
-    async fn set_batch(&self, batch: &BatchInfo) -> Result<(), String>;
+    async fn set_batch(&self, batch: &BatchInfo) -> Result<BatchInfo, String>;
     async fn sync_server_time(&self) -> Result<f64, String>;
     async fn search_courses(
         &self,
@@ -131,6 +180,8 @@ struct SessionState {
     default_batch_id: String,
     token: String,
     custom_cookie: String,
+    campus_code: String,
+    discovered_menus: Vec<(String, String)>,
     current_batch: Option<BatchInfo>,
     urlmaps: HashMap<String, String>,
 }
@@ -165,6 +216,8 @@ impl JluApiClient {
                 default_batch_id: String::new(),
                 token: String::new(),
                 custom_cookie: String::new(),
+                campus_code: String::new(),
+                discovered_menus: Vec::new(),
                 current_batch: None,
                 urlmaps,
             })),
@@ -356,8 +409,15 @@ impl CourseApiClient for JluApiClient {
         }
         let payload = &v["data"];
         let token = payload.get("token").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        self.state.write().await.token = token;
-        Ok(Self::parse_student_and_batches(payload))
+        let (student, batches) = Self::parse_student_and_batches(payload);
+        {
+            let mut st = self.state.write().await;
+            st.token = token;
+            if !student.campus_code.is_empty() {
+                st.campus_code = student.campus_code.clone();
+            }
+        }
+        Ok((student, batches))
     }
 
     async fn login_with_token(&self, token: &str, cookie: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> {
@@ -410,7 +470,11 @@ impl CourseApiClient for JluApiClient {
             if Self::code_of(&v) == 200 {
                 if let Some(payload) = v.get("data") {
                     if payload.is_object() {
-                        return Ok(Self::parse_student_and_batches(payload));
+                        let (student, batches) = Self::parse_student_and_batches(payload);
+                        if !student.campus_code.is_empty() {
+                            self.state.write().await.campus_code = student.campus_code.clone();
+                        }
+                        return Ok((student, batches));
                     }
                 }
             }
@@ -422,7 +486,7 @@ impl CourseApiClient for JluApiClient {
         Err(format!("Token 登录失败：{last_err}"))
     }
 
-    async fn set_batch(&self, batch: &BatchInfo) -> Result<(), String> {
+    async fn set_batch(&self, batch: &BatchInfo) -> Result<BatchInfo, String> {
         let headers = self.build_headers(None, false).await;
         let url = format!("{}/xsxk/elective/user", self.base_url);
         let resp = self
@@ -439,19 +503,43 @@ impl CourseApiClient for JluApiClient {
             let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("设置批次失败");
             return Err(msg.to_string());
         }
-        self.state.write().await.current_batch = Some(batch.clone());
+
+        let mut enriched = batch.clone();
+        self.state.write().await.current_batch = Some(enriched.clone());
 
         let grab_url = format!("{}/xsxk/elective/grablessons?batchId={}", self.base_url, batch.batch_id);
         let headers2 = self.build_headers(None, true).await;
         if let Ok(r) = self.http.get(&grab_url).headers(headers2).send().await {
             if let Ok(html) = r.text().await {
                 let extracted = parse_urlmaps(&html);
-                if !extracted.is_empty() {
-                    self.state.write().await.urlmaps.extend(extracted);
+                let menus = parse_menu_list(&html);
+                let campus = parse_current_campus(&html);
+
+                {
+                    let mut st = self.state.write().await;
+                    if !extracted.is_empty() {
+                        st.urlmaps.extend(extracted);
+                    }
+                    if let Some(code) = campus {
+                        st.campus_code = code;
+                    }
+                    if !menus.is_empty() {
+                        st.discovered_menus = menus.clone();
+                    }
                 }
+
+                for (code, name) in menus {
+                    if !enriched.clazz_type_list.iter().any(|c| c == &code) {
+                        enriched.clazz_type_list.push(code.clone());
+                    }
+                    if !name.is_empty() {
+                        enriched.custom_type_names.insert(code, name);
+                    }
+                }
+                self.state.write().await.current_batch = Some(enriched.clone());
             }
         }
-        Ok(())
+        Ok(enriched)
     }
 
     async fn sync_server_time(&self) -> Result<f64, String> {
@@ -498,8 +586,15 @@ impl CourseApiClient for JluApiClient {
             if !keyword.trim().is_empty() {
                 obj.insert("KEY".into(), Value::String(keyword.trim().to_string()));
             }
-            if teaching_class_type != "ALLKC" && !campus.trim().is_empty() {
-                obj.insert("campus".into(), Value::String(campus.trim().to_string()));
+            if teaching_class_type != "ALLKC" {
+                let eff_campus = if !campus.trim().is_empty() {
+                    campus.trim().to_string()
+                } else {
+                    self.state.read().await.campus_code.clone()
+                };
+                if !eff_campus.is_empty() {
+                    obj.insert("campus".into(), Value::String(eff_campus));
+                }
             }
             if only_available {
                 obj.insert("SFYM".into(), Value::String("0".into()));
@@ -955,5 +1050,25 @@ mod tests {
         let r2 = client.select_course_once(&courses[1], GrabChannel::Favorite, false).await;
         assert!(r2.body.contains("收藏通道成功"));
         let _offset = client.sync_server_time().await.unwrap();
+    }
+
+    #[test]
+    fn test_parse_menu_list_and_campus() {
+        let html = r#"
+            var currentCampus = {"code":"01","name":"前卫校区"};
+            menuList = [
+                {"teachingClassType":"TJKC","displayName":"推荐课程"},
+                {"teachingClassType":"TSJYHXKC","displayName":"通识教育核心课"},
+                {"displayName":"美育类课程","teachingClassType":"MYLKC"},
+                {"teachingClassType":"YXKC","displayName":"已选课程"},
+                {"teachingClassType":"SCKC","displayName":"收藏课程"}
+            ];
+        "#;
+        let menus = parse_menu_list(html);
+        assert_eq!(menus.len(), 3);
+        assert_eq!(menus[0], ("TJKC".into(), "推荐课程".into()));
+        assert_eq!(menus[1], ("TSJYHXKC".into(), "通识教育核心课".into()));
+        assert_eq!(menus[2], ("MYLKC".into(), "美育类课程".into()));
+        assert_eq!(parse_current_campus(html).as_deref(), Some("01"));
     }
 }

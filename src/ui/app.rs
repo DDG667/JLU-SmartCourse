@@ -301,7 +301,7 @@ impl SmartCourseApp {
         };
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res = client.set_batch(&batch).await.map(|_| batch);
+            let res = client.set_batch(&batch).await;
             let _ = tx.send(AppEvent::BatchReady(res));
         });
     }
@@ -310,7 +310,7 @@ impl SmartCourseApp {
         let Some(batch) = self.current_batch.clone() else {
             return;
         };
-        self.search_state.set_available_types(&batch.clazz_type_list);
+        self.search_state.set_available_types(&batch);
         if !batch.begin_time.is_empty() {
             self.grab_state.set_default_launch_time(&batch.begin_time);
         }
@@ -669,7 +669,7 @@ impl SmartCourseApp {
                     Frame::new()
                         .fill(TN::SURFACE)
                         .stroke(Stroke::new(1.0_f32, TN::SURFACE_HIGHEST))
-                        .corner_radius(eframe::egui::CornerRadius::same(12))
+                        .corner_radius(eframe::egui::CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_min_width((ui.available_width() - 24.0).max(0.0));

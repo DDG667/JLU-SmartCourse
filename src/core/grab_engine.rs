@@ -607,7 +607,7 @@ mod tests {
         async fn fetch_captcha(&self) -> Result<(String, String), String> { Ok(("".into(), "".into())) }
         async fn login(&self, _: &str, _: &str, _: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> { unimplemented!() }
         async fn login_with_token(&self, _: &str, _: &str) -> Result<(StudentInfo, Vec<BatchInfo>), String> { unimplemented!() }
-        async fn set_batch(&self, _: &BatchInfo) -> Result<(), String> { Ok(()) }
+        async fn set_batch(&self, b: &BatchInfo) -> Result<BatchInfo, String> { Ok(b.clone()) }
         async fn sync_server_time(&self) -> Result<f64, String> { Ok(0.0) }
         async fn search_courses(&self, _: &str, _: usize, _: usize, _: &str, _: &str, _: bool, _: bool) -> Result<(Vec<Course>, usize), String> { Ok((vec![], 0)) }
         async fn get_selected_courses(&self) -> Result<Vec<Course>, String> { Ok(vec![]) }

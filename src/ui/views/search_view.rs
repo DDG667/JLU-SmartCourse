@@ -1,16 +1,33 @@
-//! Material 3 + Tokyo Night Full-Catalog Course Search view with live conflict pills.
+//! Material 3 + Tokyo Night Full-Catalog Course Search view with all JLU web categories.
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
 
 use crate::core::conflict_engine::analyze_course_conflicts;
 use crate::models::{
-    course_type_label, ConflictSeverity, Course, GrabItem, DAY_NAMES,
+    course_type_label, BatchInfo, ConflictSeverity, Course, GrabItem, DAY_NAMES,
 };
 use crate::ui::components::{
     format_capacity_pill, m3_card, m3_filled_button, m3_filter_chip, m3_outlined_button,
-    m3_status_pill, m3_tonal_button, truncate_chars,
+    m3_status_pill, m3_text_input, m3_tonal_button, truncate_chars,
 };
 use crate::ui::theme::TN;
+
+const WEB_CATEGORY_ORDER: &[&str] = &[
+    "TJKC",
+    "ALLKC",
+    "TSJYHXKC",
+    "TSJYFHXKC",
+    "MYLKC",
+    "SZXZBXK",
+    "DYKZKC",
+    "XGKC",
+    "FANKC",
+    "FAWKC",
+    "TYKC",
+    "CXKC",
+    "FXKC",
+    "YJSKC",
+];
 
 pub enum SearchAction {
     None,
@@ -27,7 +44,7 @@ pub enum SearchAction {
 }
 
 pub struct SearchViewState {
-    pub tab_types: Vec<String>,
+    pub tab_types: Vec<(String, String)>, // (code, display_name)
     pub active_tab: String,
     pub keyword: String,
     pub day_filter: u8,
@@ -43,11 +60,14 @@ pub struct SearchViewState {
 
 impl Default for SearchViewState {
     fn default() -> Self {
+        let tabs: Vec<(String, String)> = [
+            "TJKC", "ALLKC", "TSJYHXKC", "TSJYFHXKC", "MYLKC", "SZXZBXK", "XGKC", "TYKC",
+        ]
+        .iter()
+        .map(|c| ((*c).to_string(), course_type_label(c).to_string()))
+        .collect();
         Self {
-            tab_types: vec![
-                "ALLKC".into(), "TJKC".into(), "XGKC".into(),
-                "FANKC".into(), "FAWKC".into(), "TYKC".into(), "CXKC".into(),
-            ],
+            tab_types: tabs,
             active_tab: "ALLKC".into(),
             keyword: String::new(),
             day_filter: 0,
@@ -64,16 +84,49 @@ impl Default for SearchViewState {
 }
 
 impl SearchViewState {
-    pub fn set_available_types(&mut self, types: &[String]) {
-        let mut ordered = vec!["ALLKC".to_string()];
-        for t in types {
-            if t != "ALLKC" && !ordered.contains(t) {
-                ordered.push(t.clone());
+    /// Populate tabs matching all real JLU web categories plus any batch-provided custom categories.
+    pub fn set_available_types(&mut self, batch: &BatchInfo) {
+        let mut codes: Vec<String> = vec![
+            "TJKC".into(),
+            "ALLKC".into(),
+            "TSJYHXKC".into(),
+            "TSJYFHXKC".into(),
+            "MYLKC".into(),
+            "SZXZBXK".into(),
+            "XGKC".into(),
+        ];
+        for c in &batch.clazz_type_list {
+            if !matches!(c.as_str(), "YXKC" | "SCKC" | "") && !codes.iter().any(|x| x == c) {
+                codes.push(c.clone());
             }
         }
-        self.tab_types = ordered;
-        if !self.tab_types.contains(&self.active_tab) {
-            self.active_tab = "ALLKC".into();
+        // Sort following official JLU web ordering while keeping unknown codes at the end
+        codes.sort_by_key(|c| {
+            WEB_CATEGORY_ORDER
+                .iter()
+                .position(|x| *x == c.as_str())
+                .unwrap_or(99)
+        });
+
+        self.tab_types = codes
+            .into_iter()
+            .map(|code| {
+                let label = batch
+                    .custom_type_names
+                    .get(&code)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| course_type_label(&code).to_string());
+                (code, label)
+            })
+            .collect();
+
+        if !self.tab_types.iter().any(|(c, _)| c == &self.active_tab) {
+            self.active_tab = self
+                .tab_types
+                .first()
+                .map(|(c, _)| c.clone())
+                .unwrap_or_else(|| "ALLKC".into());
         }
     }
 }
@@ -91,7 +144,7 @@ pub fn render_search_view(
         ui.label(
             RichText::new("全校课程搜索与冲突预检")
                 .color(TN::ON_SURFACE_BRIGHT)
-                .size(19.0)
+                .size(18.5)
                 .strong(),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -105,12 +158,12 @@ pub fn render_search_view(
     });
     ui.add_space(6.0);
 
-    // M3 Category Chips
+    // Full JLU web category chips
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        for code in st.tab_types.clone() {
+        for (code, label) in st.tab_types.clone() {
             let selected = st.active_tab == code;
-            if m3_filter_chip(ui, course_type_label(&code), selected).clicked() && !selected {
+            if m3_filter_chip(ui, &label, selected).clicked() && !selected {
                 st.active_tab = code.clone();
                 st.page = 1;
                 action = SearchAction::Query {
@@ -128,15 +181,15 @@ pub fn render_search_view(
     // Search & Filter Card
     m3_card(ui, |ui| {
         ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 216.0).max(160.0);
-            let enter = ui
-                .add_sized(
-                    [input_w, 34.0],
-                    egui::TextEdit::singleline(&mut st.keyword)
-                        .hint_text("搜索课程名 / 课程号 / 教师 / 教室…"),
-                )
-                .lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let input_w = (ui.available_width() - 210.0).max(160.0);
+            let resp = m3_text_input(
+                ui,
+                &mut st.keyword,
+                "搜索课程名 / 课程号 / 教师 / 教室…",
+                input_w,
+                false,
+            );
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
             egui::ComboBox::from_id_salt("search_day_filter")
                 .selected_text(if st.day_filter == 0 {
@@ -144,7 +197,7 @@ pub fn render_search_view(
                 } else {
                     DAY_NAMES[st.day_filter as usize]
                 })
-                .width(108.0)
+                .width(106.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut st.day_filter, 0, "全部星期");
                     for d in 1u8..=7 {
@@ -210,7 +263,7 @@ pub fn render_search_view(
         .collect();
 
     // Course Cards List
-    let avail_h = (ui.available_height() - 44.0).max(160.0);
+    let avail_h = (ui.available_height() - 42.0).max(160.0);
     egui::ScrollArea::vertical()
         .max_height(avail_h)
         .show(ui, |ui| {
@@ -233,7 +286,7 @@ pub fn render_search_view(
                 egui::Frame::new()
                     .fill(TN::SURFACE)
                     .stroke(egui::Stroke::new(1.0_f32, TN::SURFACE_HIGHEST))
-                    .corner_radius(egui::CornerRadius::same(14))
+                    .corner_radius(egui::CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_min_width((card_w - 28.0).max(0.0));
@@ -248,7 +301,7 @@ pub fn render_search_view(
                                         ui.label(
                                             RichText::new(c.display_name())
                                                 .color(TN::ON_SURFACE_BRIGHT)
-                                                .size(14.5)
+                                                .size(14.0)
                                                 .strong(),
                                         );
                                         m3_status_pill(
@@ -324,8 +377,8 @@ pub fn render_search_view(
                                         )
                                         .fill(Color32::TRANSPARENT)
                                         .stroke(egui::Stroke::new(1.0_f32, TN::OUTLINE_VARIANT))
-                                        .corner_radius(egui::CornerRadius::same(16))
-                                        .min_size(Vec2::new(34.0, 30.0)),
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .min_size(Vec2::new(34.0, 32.0)),
                                     )
                                     .on_hover_text("同步收藏到选课官网（受官网数量限制）")
                                     .clicked()
